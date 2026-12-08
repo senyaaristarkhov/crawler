@@ -1,21 +1,51 @@
 import asyncio
 import json
 import logging
+import re
 import time
+from collections import Counter
+from pathlib import Path
 
+import aiofiles
 import aiohttp
 from bs4 import BeautifulSoup
 from urllib.parse import urldefrag, urljoin, urlparse
+from utils import CrawlerQueue, SemaphoreManager
 
 logger = logging.getLogger(__name__)
 
 
 class AsyncCrawler:
-    def __init__(self, max_concurrent: int = 10):
+    # URLs that are almost certainly files, not HTML pages: they end with
+    # one of these extensions, optionally followed by a ?query.
+    DEFAULT_EXCLUDE_PATTERNS = (
+        r"\.(?:"
+        r"pdf|docx?|xlsx?|pptx?|odt|rtf|csv"  # documents
+        r"|zip|rar|7z|tar|gz|bz2|xz"  # archives
+        r"|jpe?g|png|gif|svg|webp|bmp|ico|tiff?"  # images
+        r"|mp3|wav|ogg|flac|mp4|avi|mov|wmv|webm|mkv"  # audio, video
+        r"|css|js|json|xml|rss|woff2?|ttf|eot"  # site assets, feeds
+        r"|exe|msi|dmg|apk|iso|bin"  # executables
+        r")(?:\?|$)",
+    )
+
+    def __init__(
+        self,
+        max_concurrent: int = 10,
+        max_depth: int = 3,
+        max_per_domain: int = 2,
+    ):
         self.max_concurrent = max_concurrent
+        self.max_depth = max_depth
         self._session = None
         self._sites = None
         self.parser = HTMLParser()
+        self.semaphores = SemaphoreManager(max_concurrent, max_per_domain)
+
+        # Crawl state, reset by every crawl() call
+        self.visited_urls: set[str] = set()
+        self.processed_urls: dict[str, dict] = {}
+        self.failed_urls: dict[str, str] = {}
 
     def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -28,13 +58,238 @@ class AsyncCrawler:
             )
             self._connector = aiohttp.TCPConnector(
                 limit=self.max_concurrent,
-                limit_per_host=10,
+                limit_per_host=0,
             )
             self._session = aiohttp.ClientSession(
                 connector=self._connector,
                 timeout=self._timeout,
             )
         return self._session
+
+    async def crawl(
+        self,
+        start_urls: list[str],
+        max_pages: int = 100,
+        same_domain_only: bool = False,
+        exclude_patterns: list[str | re.Pattern] | None = None,
+        include_patterns: list[str | re.Pattern] | None = None,
+        progress_interval: float | None = 1.0,
+    ) -> dict[str, dict]:
+        """Crawl from start_urls following links, breadth-first.
+
+        exclude_patterns / include_patterns are regular expressions searched
+        anywhere in a found link (case-insensitive). A link matching any
+        exclude pattern is skipped. If include_patterns is given, a link must
+        match at least one of them. Exclude wins over include. Start URLs are
+        not checked against the patterns.
+
+        If exclude_patterns is None, DEFAULT_EXCLUDE_PATTERNS is used to skip
+        links to files (pdf, images, archives, ...). Pass [] to disable it.
+
+        Progress is printed every progress_interval seconds; None disables it.
+
+        Returns processed_urls: {url: parsed page}. Pages that failed are
+        in failed_urls, every page that was fetched is in visited_urls.
+        """
+        if exclude_patterns is None:
+            exclude_patterns = self.DEFAULT_EXCLUDE_PATTERNS
+        self._exclude = self._compile_patterns(exclude_patterns, "exclude")
+        self._include = self._compile_patterns(include_patterns, "include")
+
+        self._crawl_max_depth = self.max_depth
+        self._crawl_max_pages = max_pages
+        self._pages_started = 0
+        self._crawl_started_at = time.perf_counter()
+        self._crawl_queue = CrawlerQueue()
+        self._depths: dict[str, int] = {}
+        self._queued_per_domain: Counter[str] = Counter()
+        self.visited_urls = set()
+        self.processed_urls = {}
+        self.failed_urls = {}
+
+        start_urls = [self._canonical_url(url) for url in start_urls]
+        self._allowed_domains = (
+            {urlparse(url).netloc for url in start_urls}
+            if same_domain_only
+            else None
+        )
+        for url in start_urls:
+            if not self._enqueue(url, depth=0, check_patterns=False):
+                logger.warning("Start URL skipped: %s", url)
+
+        async with asyncio.TaskGroup() as tg:
+            for _ in range(self.max_concurrent):
+                tg.create_task(self._crawl_worker())
+            progress = None
+            if progress_interval is not None:
+                progress = tg.create_task(self._report_progress(progress_interval))
+            await self._crawl_queue.join()
+            self._crawl_queue.shutdown()
+            if progress is not None:
+                progress.cancel()  # its loop never ends by itself
+
+        if progress_interval is not None:
+            print(self._format_progress(), flush=True)  # final line
+        return self.processed_urls
+
+    def get_crawl_stats(self) -> dict:
+        """Current crawl statistics, also used for the progress line."""
+        queue_stats = self._crawl_queue.get_stats()
+        elapsed = time.perf_counter() - self._crawl_started_at
+        done = queue_stats["processed"] + queue_stats["failed"]
+        return {
+            "processed": queue_stats["processed"],
+            "failed": queue_stats["failed"],
+            "queued": queue_stats["queued"],
+            "in_progress": queue_stats["in_progress"],
+            "active_requests": self.semaphores.get_stats()["active"],
+            "elapsed": elapsed,
+            "pages_per_sec": done / elapsed if elapsed > 0 else 0.0,
+        }
+
+    def _format_progress(self) -> str:
+        s = self.get_crawl_stats()
+        return (
+            f"processed: {s['processed']} | queued: {s['queued']} | "
+            f"in progress: {s['in_progress']} "
+            f"(downloading: {s['active_requests']}) | "
+            f"errors: {s['failed']} | "
+            f"{s['pages_per_sec']:.1f} pages/s | {s['elapsed']:.1f} s"
+        )
+
+    async def _report_progress(self, interval: float):
+        """Print the progress line every `interval` seconds until cancelled."""
+        while True:
+            await asyncio.sleep(interval)
+            print(self._format_progress(), flush=True)
+
+    async def _crawl_worker(self):
+        queue = self._crawl_queue
+        while (url := await queue.get_next()) is not None:
+            self._start_page(url)
+            depth = self._depths[url]
+            try:
+                page = await self._process_page(url, depth)
+            except Exception as e:
+                error = self._describe_error(e)
+                logger.warning("Failed %s: %s", url, error)
+                self.failed_urls[url] = error
+                queue.mark_failed(url, error)
+            else:
+                logger.info("Done %s (depth %d)", url, depth)
+                self.processed_urls[url] = page
+                queue.mark_processed(url)
+
+    def _start_page(self, url: str):
+        """Count a page taken from the queue and enforce max_pages."""
+        self.visited_urls.add(url)
+        self._pages_started += 1
+        if self._pages_started >= self._crawl_max_pages:
+            # Drop everything still waiting; pages in progress finish.
+            self._crawl_queue.shutdown(immediate=True)
+
+    async def _process_page(self, url: str, depth: int) -> dict:
+        async with self.semaphores.acquire(url):
+            logger.info("Downloading %s (depth %d)", url, depth)
+            html = await self.fetch_url(url)
+        page = await self.parser.parse_html(html, url)
+        page["depth"] = depth
+
+        # Links must be queued before the page is marked done,
+        # otherwise join() could return while new work is being added.
+        if depth < self._crawl_max_depth:
+            for link in page["links"]:
+                self._enqueue(link, depth + 1)
+        return page
+
+    def _enqueue(
+        self, url: str, depth: int, check_patterns: bool = True
+    ) -> bool:
+        """Queue a URL if it passes all filters; return True if queued."""
+        url = self._canonical_url(url)
+        if depth > self._crawl_max_depth:
+            return False
+        if url in self.visited_urls:
+            return False
+        if not self._is_allowed(url):
+            return False
+        if check_patterns and not self._matches_patterns(url):
+            return False
+
+        # Fair share between sites: the n-th URL of a domain gets priority -n,
+        # so URLs of different domains come out of the queue in turns
+        # (1st of each site, then 2nd of each site, ...). Within one domain
+        # the order of discovery, and so breadth-first order, is kept.
+        domain = urlparse(url).netloc
+        priority = -self._queued_per_domain[domain]
+        if not self._crawl_queue.add_url(url, priority=priority):
+            return False  # already queued, or the crawl is stopping
+        self._queued_per_domain[domain] += 1
+        self._depths[url] = depth
+        return True
+
+    def _is_allowed(self, url: str) -> bool:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return False
+        if self._allowed_domains is not None:
+            return parsed.netloc in self._allowed_domains
+        return True
+
+    def _matches_patterns(self, url: str) -> bool:
+        """Apply exclude_patterns, then include_patterns."""
+        if any(pattern.search(url) for pattern in self._exclude):
+            return False
+        if self._include:
+            return any(pattern.search(url) for pattern in self._include)
+        return True
+
+    @staticmethod
+    def _compile_patterns(
+        patterns: str | re.Pattern | list | tuple | None, kind: str
+    ) -> list[re.Pattern]:
+        """Compile regex strings; reject invalid ones with a clear error."""
+        if patterns is None:
+            return []
+        if isinstance(patterns, (str, re.Pattern)):
+            patterns = [patterns]  # a single pattern instead of a list
+        compiled = []
+        for pattern in patterns:
+            if isinstance(pattern, re.Pattern):
+                compiled.append(pattern)
+                continue
+            if not isinstance(pattern, str):
+                raise TypeError(
+                    f"{kind} pattern must be str or re.Pattern, "
+                    f"got {type(pattern).__name__}"
+                )
+            try:
+                compiled.append(re.compile(pattern, re.IGNORECASE))
+            except re.error as e:
+                raise ValueError(
+                    f"Invalid {kind} pattern {pattern!r}: {e}"
+                ) from e
+        return compiled
+
+    @staticmethod
+    def _canonical_url(url: str) -> str:
+        """
+        "https://site.com" and "https://site.com/#top" both become
+        "https://site.com/", so the same page is not crawled twice.
+        """
+        url = urldefrag(url.strip()).url
+        parsed = urlparse(url)
+        if not parsed.path:
+            url = parsed._replace(path="/").geturl()
+        return url
+
+    @staticmethod
+    def _describe_error(error: Exception) -> str:
+        if isinstance(error, aiohttp.ClientResponseError):
+            return f"HTTP {error.status}"
+        message = str(error)
+        name = type(error).__name__
+        return f"{name}: {message}" if message else name
 
     async def _worker(self):
         while True:
@@ -250,6 +505,8 @@ class HTMLParser:
         return lists
 
 
+
+
 DEMO_URLS = [
     "https://example.com",
     "https://www.python.org",
@@ -387,5 +644,74 @@ async def main():
     print(f"Time:        {elapsed:.2f} s")
 
 
+CRAWL_DEMO_START_URLS = [
+    "https://quotes.toscrape.com/",
+    "https://books.toscrape.com/",
+]
+RESULTS_DIR = Path(__file__).resolve().parents[2] / "data"
+
+
+async def save_results(path: Path, data: dict) -> None:
+    """Write data as pretty JSON without blocking the event loop."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    async with aiofiles.open(path, "w", encoding="utf-8") as f:
+        await f.write(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+async def demo_day3():
+    """Day 3 demo: crawl sites with a depth limit, live progress, saving."""
+    logging.basicConfig(
+        level=logging.WARNING,  # INFO lines would drown the progress output
+        format="%(asctime)s %(levelname)-7s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    crawler = AsyncCrawler(max_concurrent=10, max_depth=2)
+    print(f"Start URLs: {', '.join(CRAWL_DEMO_START_URLS)}")
+    print(f"max_depth={crawler.max_depth}, max_pages=50, same_domain_only\n")
+    try:
+        results = await crawler.crawl(
+            start_urls=CRAWL_DEMO_START_URLS,
+            max_pages=50,
+            same_domain_only=True,
+        )
+    finally:
+        await crawler.close()
+    stats = crawler.get_crawl_stats()
+
+    path = RESULTS_DIR / f"crawl_{time.strftime('%Y%m%d_%H%M%S')}.json"
+    await save_results(
+        path,
+        {
+            "start_urls": CRAWL_DEMO_START_URLS,
+            "settings": {
+                "max_depth": crawler.max_depth,
+                "max_pages": 50,
+                "same_domain_only": True,
+            },
+            "stats": stats,
+            "pages": results,
+            "failed": crawler.failed_urls,
+            "visited": sorted(crawler.visited_urls),
+        },
+    )
+
+    by_depth = Counter(page["depth"] for page in results.values())
+    by_domain = Counter(urlparse(url).netloc for url in results)
+    print("\n=== Crawl summary ===")
+    print(f"Processed:   {len(results)} pages")
+    print(f"Failed:      {len(crawler.failed_urls)}")
+    for url, error in crawler.failed_urls.items():
+        print(f"  {url}: {error}")
+    print(f"By depth:    {dict(sorted(by_depth.items()))}")
+    print(f"By site:     {dict(by_domain)}")
+    print(f"Links found: {sum(len(p['links']) for p in results.values())}")
+    print(
+        f"Time:        {stats['elapsed']:.1f} s, "
+        f"{stats['pages_per_sec']:.1f} pages/s"
+    )
+    print(f"Saved to:    {path}")
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(demo_day3())
