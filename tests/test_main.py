@@ -1,4 +1,4 @@
-"""Tests for HTMLParser, AsyncCrawler and CrawlerQueue.
+"""Tests for HTMLParser, AsyncCrawler, CrawlerQueue and day 4 politeness.
 
 All tests work offline: HTML is given as strings, and network calls
 are replaced with stubs (a fake site is a dict {url: html}).
@@ -6,6 +6,7 @@ are replaced with stubs (a fake site is a dict {url: html}).
 
 import asyncio
 import logging
+import time
 from collections import Counter
 
 import aiohttp
@@ -13,7 +14,13 @@ import pytest
 from bs4 import BeautifulSoup
 
 from main import AsyncCrawler, HTMLParser
-from utils import CrawlerQueue, SemaphoreManager
+from utils import (
+    CrawlerQueue,
+    RateLimiter,
+    RequestMonitor,
+    RobotsParser,
+    SemaphoreManager,
+)
 
 BASE_URL = "https://site.com/blog/post1"
 
@@ -315,7 +322,7 @@ def run_crawl(site: dict[str, str], start_urls: list[str], **crawl_kwargs):
     crawler = AsyncCrawler(max_concurrent=3, max_depth=max_depth)
     fetches = Counter()
 
-    async def fake_fetch_url(url):
+    async def fake_fetch_url(url, user_agent=None):
         fetches[url] += 1
         await asyncio.sleep(0)  # let other workers run, like real I/O
         if url not in site:
@@ -399,6 +406,7 @@ class TestCrawlerQueue:
             "in_progress": 1,
             "processed": 1,
             "failed": 1,
+            "skipped": 0,
             "seen": 4,
         }
 
@@ -782,7 +790,7 @@ class TestSemaphoreManager:
         )
         active = peak = 0
 
-        async def fake_fetch_url(url):
+        async def fake_fetch_url(url, user_agent=None):
             nonlocal active, peak
             active += 1
             peak = max(peak, active)
@@ -796,3 +804,578 @@ class TestSemaphoreManager:
         )
         assert len(results) == 13
         assert peak == 2  # 10 workers, but only 2 requests to s.com at once
+
+
+# --- Day 4: rate limiting, robots.txt, delays ---------------------------------
+
+# Timing tests use real (short) sleeps. Timers on Windows tick every ~16 ms,
+# so a measured gap may be that much shorter or longer than planned.
+TOLERANCE = 0.02
+
+
+def gaps(times: list[float]) -> list[float]:
+    times = sorted(times)
+    return [later - earlier for earlier, later in zip(times, times[1:])]
+
+
+def acquire_times(limiter: RateLimiter, domains: list, **acquire_kwargs):
+    """Call acquire() for every domain at once; return when each got through."""
+
+    async def scenario():
+        start = time.monotonic()
+
+        async def one(domain):
+            await limiter.acquire(domain, **acquire_kwargs)
+            return time.monotonic() - start
+
+        return await asyncio.gather(*(one(domain) for domain in domains))
+
+    return asyncio.run(scenario())
+
+
+class TestRateLimiter:
+    def test_one_domain_requests_are_spaced(self):
+        times = acquire_times(RateLimiter(requests_per_second=10), ["a.com"] * 4)
+        assert min(times) < TOLERANCE  # the first one does not wait
+        assert all(gap >= 0.1 - TOLERANCE for gap in gaps(times))
+        assert max(times) >= 0.3 - TOLERANCE
+
+    def test_different_domains_do_not_wait_for_each_other(self):
+        limiter = RateLimiter(requests_per_second=10)
+        times = acquire_times(limiter, ["a.com", "b.com", "c.com", "d.com"])
+        assert max(times) < 0.1 - TOLERANCE
+
+    def test_each_domain_has_its_own_schedule(self):
+        limiter = RateLimiter(requests_per_second=10)
+        domains = ["a.com", "b.com"] * 3
+        times = acquire_times(limiter, domains)
+        by_domain = {"a.com": [], "b.com": []}
+        for domain, moment in zip(domains, times):
+            by_domain[domain].append(moment)
+        for moments in by_domain.values():
+            assert all(gap >= 0.1 - TOLERANCE for gap in gaps(moments))
+        # 3 requests per domain take ~0.2 s, not 0.5 s as one queue would
+        assert max(times) < 0.3
+
+    def test_global_limit_spaces_all_domains(self):
+        limiter = RateLimiter(requests_per_second=10, per_domain=False)
+        times = acquire_times(limiter, ["a.com", "b.com", "c.com"])
+        assert all(gap >= 0.1 - TOLERANCE for gap in gaps(times))
+
+    def test_min_delay_wins_over_fast_rate(self):
+        limiter = RateLimiter(requests_per_second=100, min_delay=0.1)
+        times = acquire_times(limiter, ["a.com"] * 3)
+        assert all(gap >= 0.1 - TOLERANCE for gap in gaps(times))
+
+    def test_delay_argument_is_used_as_crawl_delay(self):
+        limiter = RateLimiter(requests_per_second=100)
+        times = acquire_times(limiter, ["a.com"] * 3, delay=0.1)
+        assert all(gap >= 0.1 - TOLERANCE for gap in gaps(times))
+
+    def test_jitter_adds_random_extra_delay(self, monkeypatch):
+        import utils
+
+        monkeypatch.setattr(utils.random, "uniform", lambda low, high: high)
+        limiter = RateLimiter(requests_per_second=100, jitter=0.1)
+        times = acquire_times(limiter, ["a.com"] * 3)
+        assert all(gap >= 0.11 - TOLERANCE for gap in gaps(times))
+
+    def test_jitter_stays_in_range(self):
+        limiter = RateLimiter(requests_per_second=10, jitter=0.05)
+        intervals = [limiter._interval(0.0) for _ in range(200)]
+        assert all(0.1 <= interval <= 0.15 for interval in intervals)
+        assert len(set(intervals)) > 1  # really random
+
+    def test_no_rate_means_no_waiting(self):
+        times = acquire_times(RateLimiter(requests_per_second=None), ["a"] * 5)
+        assert max(times) < TOLERANCE
+
+    def test_acquire_returns_wait_time(self):
+        async def scenario():
+            limiter = RateLimiter(requests_per_second=10)
+            return [await limiter.acquire("a.com") for _ in range(2)]
+
+        first, second = asyncio.run(scenario())
+        assert first == 0
+        assert second == pytest.approx(0.1, abs=TOLERANCE)
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"requests_per_second": 0},
+            {"requests_per_second": -1},
+            {"jitter": -0.1},
+            {"min_delay": -1},
+        ],
+    )
+    def test_invalid_settings(self, kwargs):
+        with pytest.raises(ValueError):
+            RateLimiter(**kwargs)
+
+    def test_domain_is_required_per_domain(self):
+        with pytest.raises(ValueError):
+            asyncio.run(RateLimiter().acquire())
+
+
+ROBOTS_TXT = """
+# comment line
+Disallow: /ignored   # rules before any User-agent are ignored
+
+User-agent: MyBot
+User-agent: OtherBot
+Disallow: /private
+Allow: /private/public
+Crawl-delay: 2
+
+User-agent: *
+Disallow: /admin
+Disallow: /*.pdf$
+Disallow: /search?
+Disallow: /tmp/*/cache
+Crawl-delay: 1
+"""
+
+
+def load_robots(status: int = 200, text: str = ROBOTS_TXT) -> RobotsParser:
+    async def fetcher(url):
+        return status, text
+
+    robots = RobotsParser("MyBot/1.0", fetcher=fetcher)
+    asyncio.run(robots.fetch_robots("https://r.com/"))
+    return robots
+
+
+class TestRobotsParser:
+    @pytest.mark.parametrize(
+        "path, user_agent, allowed",
+        [
+            ("/", "MyBot/1.0", True),
+            ("/private", "MyBot/1.0", False),
+            ("/private/x", "MyBot/1.0", False),
+            ("/private/public/x", "MyBot/1.0", True),  # longer Allow wins
+            ("/admin", "MyBot/1.0", True),  # MyBot ignores the * group
+            ("/private", "otherbot", False),  # same group as MyBot
+            ("/private", "OtherBot/2.0 (+https://o.com)", False),
+            ("/admin", "*", False),
+            ("/admin/users", "SomeBot/1.0", False),  # unknown bot -> *
+            ("/ignored", "*", True),
+            ("/docs/a.pdf", "*", False),  # * and $
+            ("/docs/a.pdf?download=1", "*", True),  # $ = end of URL
+            ("/search?q=python", "*", False),  # query string is checked
+            ("/search", "*", True),
+            ("/tmp/1/cache", "*", False),
+            ("/robots.txt", "*", True),
+        ],
+    )
+    def test_can_fetch(self, path, user_agent, allowed):
+        robots = load_robots()
+        assert robots.can_fetch("https://r.com" + path, user_agent) is allowed
+
+    def test_name_match_is_case_insensitive(self):
+        robots = load_robots()
+        assert not robots.can_fetch("https://r.com/private", "MYBOT")
+        assert robots.can_fetch("https://r.com/admin", "mybot/3.0")
+
+    @pytest.mark.parametrize(
+        "user_agent, delay",
+        [("MyBot/1.0", 2.0), ("*", 1.0), ("Unknown", 1.0)],
+    )
+    def test_crawl_delay(self, user_agent, delay):
+        robots = load_robots()
+        assert robots.get_crawl_delay(user_agent, "https://r.com/") == delay
+
+    def test_no_crawl_delay_is_zero(self):
+        robots = load_robots(text="User-agent: *\nDisallow: /x\n")
+        assert robots.get_crawl_delay() == 0.0
+
+    def test_parsed_result(self):
+        result = asyncio.run(load_robots().fetch_robots("https://r.com/page"))
+        assert result["robots_url"] == "https://r.com/robots.txt"
+        assert result["status"] == 200
+        assert result["mode"] == "parsed"
+        assert [g["user_agents"] for g in result["groups"]] == [
+            ["mybot", "otherbot"],
+            ["*"],
+        ]
+
+    def test_empty_disallow_allows_everything(self):
+        robots = load_robots(text="User-agent: *\nDisallow:\n")
+        assert robots.can_fetch("https://r.com/anything")
+
+    def test_missing_robots_allows_everything(self):
+        robots = load_robots(status=404, text="Not found")
+        assert robots.can_fetch("https://r.com/admin")
+
+    @pytest.mark.parametrize("status", [429, 500, 503])
+    def test_server_error_disallows_everything(self, status):
+        robots = load_robots(status=status)
+        assert not robots.can_fetch("https://r.com/")
+
+    def test_network_error_disallows_everything(self, caplog):
+        async def fetcher(url):
+            raise aiohttp.ClientConnectionError("refused")
+
+        robots = RobotsParser(fetcher=fetcher)
+        with caplog.at_level(logging.WARNING):
+            asyncio.run(robots.fetch_robots("https://r.com/"))
+        assert not robots.can_fetch("https://r.com/")
+        assert "disallow all" in caplog.text
+
+    def test_downloaded_once_per_site(self):
+        calls = Counter()
+
+        async def fetcher(url):
+            calls[url] += 1
+            await asyncio.sleep(0.01)
+            return 200, ROBOTS_TXT
+
+        async def scenario():
+            robots = RobotsParser(fetcher=fetcher)
+            urls = [f"https://a.com/{i}" for i in range(10)]
+            urls += [f"https://b.com/{i}" for i in range(10)]
+            await asyncio.gather(*(robots.fetch_robots(url) for url in urls))
+            await robots.fetch_robots("https://a.com/later")
+
+        asyncio.run(scenario())
+        assert calls == {
+            "https://a.com/robots.txt": 1,
+            "https://b.com/robots.txt": 1,
+        }
+
+    def test_can_fetch_needs_fetch_robots_first(self):
+        with pytest.raises(LookupError):
+            RobotsParser().can_fetch("https://r.com/")
+
+    def test_crawl_delay_needs_url_for_several_sites(self):
+        async def fetcher(url):
+            return 200, ROBOTS_TXT
+
+        async def scenario():
+            robots = RobotsParser(fetcher=fetcher)
+            await robots.fetch_robots("https://a.com/")
+            await robots.fetch_robots("https://b.com/")
+            return robots
+
+        robots = asyncio.run(scenario())
+        with pytest.raises(ValueError):
+            robots.get_crawl_delay()
+        assert robots.get_crawl_delay("*", "https://b.com/") == 1.0
+
+
+ROBOTS_SITE = {
+    "https://s.com/": page("/public", "/private/1", "/private/open", "/mobile"),
+    "https://s.com/public": page(),
+    "https://s.com/private/1": page(),
+    "https://s.com/private/open": page(),
+    "https://s.com/mobile": page(),
+}
+
+ROBOTS_SITE_RULES = """
+User-agent: *
+Disallow: /private
+Allow: /private/open
+
+User-agent: AsyncCrawler-Mobile
+Disallow: /mobile
+"""
+
+
+def run_polite_crawl(
+    site: dict[str, str],
+    robots_txt: str | None = None,
+    start_urls=("https://s.com/",),
+    crawl_kwargs: dict | None = None,
+    fetch=None,
+    **crawler_kwargs,
+):
+    """Crawl a fake site with day 4 settings.
+
+    robots_txt=None means respect_robots=False. fetch(url) may replace the
+    fake download. Returns (crawler, results, [(url, user_agent, time)]).
+    """
+    crawler_kwargs.setdefault("max_concurrent", 3)
+    crawler = AsyncCrawler(respect_robots=robots_txt is not None, **crawler_kwargs)
+    if robots_txt is not None:
+
+        async def robots_fetcher(url):
+            return 200, robots_txt
+
+        crawler.robots = RobotsParser(crawler.user_agent, fetcher=robots_fetcher)
+
+    fetched = []
+
+    async def fake_fetch_url(url, user_agent=None):
+        fetched.append((url, user_agent, time.monotonic()))
+        await asyncio.sleep(0)
+        if fetch is not None:
+            return await fetch(url)
+        if url not in site:
+            raise aiohttp.ClientResponseError(None, (), status=404)
+        return site[url]
+
+    crawler.fetch_url = fake_fetch_url
+
+    async def scenario():
+        try:
+            return await crawler.crawl(
+                list(start_urls), progress_interval=None, **(crawl_kwargs or {})
+            )
+        finally:
+            await crawler.close()
+
+    return crawler, asyncio.run(scenario()), fetched
+
+
+def fetched_paths(fetched) -> set[str]:
+    return {url.removeprefix("https://s.com") for url, _, _ in fetched}
+
+
+class TestRobotsBlocking:
+    def test_forbidden_urls_are_not_downloaded(self):
+        crawler, results, fetched = run_polite_crawl(ROBOTS_SITE, ROBOTS_SITE_RULES)
+        assert fetched_paths(fetched) == {
+            "/",
+            "/public",
+            "/private/open",
+            "/mobile",
+        }
+        assert set(crawler.blocked_urls) == {"https://s.com/private/1"}
+        assert "https://s.com/private/1" not in results
+
+    def test_blocked_urls_are_counted_and_logged(self, caplog):
+        with caplog.at_level(logging.INFO, logger="main"):
+            crawler, _, _ = run_polite_crawl(ROBOTS_SITE, ROBOTS_SITE_RULES)
+        assert crawler.blocked_urls == {
+            "https://s.com/private/1": "AsyncCrawler/1.0"
+        }
+        assert crawler.get_crawl_stats()["blocked"] == 1
+        assert "Blocked by robots.txt" in caplog.text
+        assert "https://s.com/private/1" in caplog.text
+
+    def test_blocked_urls_do_not_count_towards_max_pages(self):
+        # 4 allowed pages + 1 blocked: max_pages=4 still gets all 4
+        _, results, _ = run_polite_crawl(
+            ROBOTS_SITE, ROBOTS_SITE_RULES, crawl_kwargs={"max_pages": 4}
+        )
+        assert len(results) == 4
+
+    def test_robots_ignored_when_disabled(self):
+        crawler, results, _ = run_polite_crawl(ROBOTS_SITE)
+        assert len(results) == 5
+        assert crawler.blocked_urls == {}
+
+    def test_rules_for_own_user_agent(self):
+        crawler, _, fetched = run_polite_crawl(
+            ROBOTS_SITE, ROBOTS_SITE_RULES, user_agent="AsyncCrawler-Mobile/1.0"
+        )
+        # The Mobile group replaces "*": /private is allowed, /mobile is not
+        assert set(crawler.blocked_urls) == {"https://s.com/mobile"}
+        assert "/private/1" in fetched_paths(fetched)
+        assert {ua for _, ua, _ in fetched} == {"AsyncCrawler-Mobile/1.0"}
+
+    def test_rotation_checks_the_user_agent_of_each_request(self):
+        user_agents = ["AsyncCrawler/1.0", "AsyncCrawler-Mobile/1.0"]
+        crawler, _, fetched = run_polite_crawl(
+            ROBOTS_SITE,
+            ROBOTS_SITE_RULES,
+            rotate_user_agents=True,
+            user_agents=user_agents,
+        )
+        assert {ua for _, ua, _ in fetched} == set(user_agents)
+        for url, user_agent, _ in fetched:
+            assert crawler.robots.can_fetch(url, user_agent)
+        for url, user_agent in crawler.blocked_urls.items():
+            assert not crawler.robots.can_fetch(url, user_agent)
+
+    def test_rotation_is_off_by_default(self):
+        _, _, fetched = run_polite_crawl(ROBOTS_SITE, user_agent="MyBot/1.0")
+        assert {ua for _, ua, _ in fetched} == {"MyBot/1.0"}
+
+    def test_unavailable_robots_blocks_the_site(self):
+        crawler = AsyncCrawler(respect_robots=True)
+
+        async def robots_fetcher(url):
+            return 503, ""
+
+        crawler.robots = RobotsParser(fetcher=robots_fetcher)
+
+        async def fake_fetch_url(url, user_agent=None):
+            raise AssertionError("must not download anything")
+
+        crawler.fetch_url = fake_fetch_url
+
+        async def scenario():
+            try:
+                return await crawler.crawl(["https://s.com/"], progress_interval=None)
+            finally:
+                await crawler.close()
+
+        assert asyncio.run(scenario()) == {}
+        assert list(crawler.blocked_urls) == ["https://s.com/"]
+
+
+# / -> /1 -> /2 -> /3 on two sites
+TWO_CHAINS = {
+    f"https://{host}/{path}": page(f"/{int(path or 0) + 1}" if path != "3" else "")
+    for host in ("a.com", "b.com")
+    for path in ("", "1", "2", "3")
+}
+
+
+def times_by_domain(fetched) -> dict[str, list[float]]:
+    result = {}
+    for url, _, moment in fetched:
+        result.setdefault(url.split("/")[2], []).append(moment)
+    return result
+
+
+class TestCrawlerDelays:
+    def test_min_delay_between_requests(self):
+        _, results, fetched = run_polite_crawl(CHAIN_SITE, min_delay=0.1)
+        assert len(results) == 4  # max_depth=3: /, /1, /2, /3
+        assert all(gap >= 0.1 - TOLERANCE for gap in gaps([t for *_, t in fetched]))
+
+    def test_requests_per_second_per_domain(self):
+        _, results, fetched = run_polite_crawl(
+            TWO_CHAINS,
+            start_urls=["https://a.com/", "https://b.com/"],
+            requests_per_second=10,
+        )
+        assert len(results) == 8
+        for moments in times_by_domain(fetched).values():
+            assert all(gap >= 0.1 - TOLERANCE for gap in gaps(moments))
+        # The two sites are crawled in parallel: ~0.3 s, not ~0.7 s
+        all_times = [t for *_, t in fetched]
+        assert max(all_times) - min(all_times) < 0.5
+
+    def test_crawl_delay_from_robots(self):
+        _, _, fetched = run_polite_crawl(
+            CHAIN_SITE, "User-agent: *\nCrawl-delay: 0.1\n", max_depth=2
+        )
+        assert len(fetched) == 3
+        assert all(gap >= 0.1 - TOLERANCE for gap in gaps([t for *_, t in fetched]))
+
+    def test_jitter_keeps_minimum_delay(self):
+        _, _, fetched = run_polite_crawl(
+            CHAIN_SITE, min_delay=0.05, jitter=0.05, max_depth=3
+        )
+        assert all(gap >= 0.05 - TOLERANCE for gap in gaps([t for *_, t in fetched]))
+
+
+class TestMonitoring:
+    def test_delay_stats(self):
+        crawler, _, fetched = run_polite_crawl(CHAIN_SITE, min_delay=0.1)
+        stats = crawler.get_crawl_stats()
+        assert stats["requests"] == len(fetched) == 4
+        assert stats["min_interval"] >= 0.1 - TOLERANCE
+        assert stats["avg_interval"] >= stats["min_interval"]
+        assert stats["avg_wait"] > 0
+        assert stats["avg_rps"] > 0
+        assert stats["current_rps"] > 0
+
+    def test_progress_line_shows_rate_and_blocked(self):
+        crawler, _, _ = run_polite_crawl(ROBOTS_SITE, ROBOTS_SITE_RULES)
+        line = crawler._format_progress()
+        assert "blocked: 1" in line
+        assert "req/s" in line
+        assert "avg interval:" in line
+
+    def test_monitor_without_requests(self):
+        stats = RequestMonitor().get_stats()
+        assert stats["requests"] == 0
+        assert stats["avg_interval"] is None
+        assert stats["avg_wait"] == 0.0
+
+    def test_current_rps_uses_recent_requests_only(self, monkeypatch):
+        import utils
+
+        now = [100.0]
+        monkeypatch.setattr(utils.time, "monotonic", lambda: now[0])
+        monitor = RequestMonitor(window=5.0)
+        for _ in range(10):
+            monitor.record_request("a.com")  # 10 requests at t=100
+        now[0] = 110.0
+        monitor.record_request("a.com")  # only this one is recent
+        assert monitor.current_rps() == pytest.approx(1 / 5.0)
+        assert monitor.get_stats()["requests"] == 11
+
+
+def http_error(status: int, headers: dict | None = None):
+    return aiohttp.ClientResponseError(None, (), status=status, headers=headers)
+
+
+class TestBackoff:
+    def test_temporary_error_is_retried(self):
+        answers = [http_error(503), asyncio.TimeoutError(), page()]
+
+        async def fetch(url):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        crawler, results, fetched = run_polite_crawl(
+            {}, fetch=fetch, backoff_base=0.01
+        )
+        assert list(results) == ["https://s.com/"]
+        assert len(fetched) == 3
+        assert crawler.get_crawl_stats()["retries"] == 2
+
+    def test_not_found_is_not_retried(self):
+        crawler, _, fetched = run_polite_crawl({}, backoff_base=0.01)
+        assert len(fetched) == 1
+        assert crawler.failed_urls == {"https://s.com/": "HTTP 404"}
+
+    def test_gives_up_after_max_retries(self):
+        async def fetch(url):
+            raise http_error(503)
+
+        crawler, _, fetched = run_polite_crawl(
+            {}, fetch=fetch, max_retries=2, backoff_base=0.01
+        )
+        assert len(fetched) == 3  # 1 try + 2 retries
+        assert crawler.failed_urls == {"https://s.com/": "HTTP 503"}
+
+    def test_waits_longer_after_each_error(self):
+        async def fetch(url):
+            raise http_error(500)
+
+        _, _, fetched = run_polite_crawl(
+            {}, fetch=fetch, max_retries=3, backoff_base=0.05
+        )
+        # 0.05, 0.1, 0.2 s
+        for gap, expected in zip(gaps([t for *_, t in fetched]), [0.05, 0.1, 0.2]):
+            assert gap >= expected - TOLERANCE
+
+    @pytest.mark.parametrize(
+        "attempt, expected", [(0, 1.0), (1, 2.0), (2, 4.0), (3, 8.0), (5, 10.0)]
+    )
+    def test_backoff_delay_doubles_up_to_max(self, attempt, expected):
+        crawler = AsyncCrawler(backoff_base=1.0, backoff_max=10.0)
+        assert crawler._backoff_delay(attempt, http_error(503)) == expected
+
+    def test_retry_after_header_is_honoured(self):
+        crawler = AsyncCrawler(backoff_base=1.0, backoff_max=30.0)
+        error = http_error(429, {"Retry-After": "7"})
+        assert crawler._backoff_delay(0, error) == 7.0
+        huge = http_error(429, {"Retry-After": "3600"})
+        assert crawler._backoff_delay(0, huge) == 30.0
+
+    @pytest.mark.parametrize(
+        "error, retryable",
+        [
+            (http_error(429), True),
+            (http_error(503), True),
+            (http_error(404), False),
+            (http_error(403), False),
+            (asyncio.TimeoutError(), True),
+            (aiohttp.ServerDisconnectedError(), True),
+            (ValueError("bad html"), False),
+        ],
+    )
+    def test_which_errors_are_retried(self, error, retryable):
+        assert AsyncCrawler()._is_retryable(error) is retryable
+
+    def test_invalid_retry_settings(self):
+        with pytest.raises(ValueError):
+            AsyncCrawler(max_retries=-1)

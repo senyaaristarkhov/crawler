@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 import json
 import logging
 import re
@@ -10,7 +11,13 @@ import aiofiles
 import aiohttp
 from bs4 import BeautifulSoup
 from urllib.parse import urldefrag, urljoin, urlparse
-from utils import CrawlerQueue, SemaphoreManager
+from utils import (
+    CrawlerQueue,
+    RateLimiter,
+    RequestMonitor,
+    RobotsParser,
+    SemaphoreManager,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,23 +36,79 @@ class AsyncCrawler:
         r")(?:\?|$)",
     )
 
+    # Errors worth retrying: the server is overloaded or the network failed.
+    # Other HTTP errors (404, 403, ...) will not change on a retry.
+    RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+    DEFAULT_USER_AGENT = "AsyncCrawler/1.0"
+    # Used for rotation when user_agents is not given: names of our own bot,
+    # not fake browsers, so sites can still tell who is crawling them.
+    DEFAULT_USER_AGENTS = (
+        "AsyncCrawler/1.0",
+        "AsyncCrawler-Desktop/1.0",
+        "AsyncCrawler-Mobile/1.0",
+    )
+
     def __init__(
         self,
         max_concurrent: int = 10,
         max_depth: int = 3,
         max_per_domain: int = 2,
+        requests_per_second: float | None = None,
+        min_delay: float = 0.0,
+        jitter: float = 0.0,
+        respect_robots: bool = False,
+        user_agent: str = DEFAULT_USER_AGENT,
+        rotate_user_agents: bool = False,
+        user_agents: list[str] | None = None,
+        max_retries: int = 3,
+        backoff_base: float = 1.0,
+        backoff_max: float = 30.0,
     ):
+        """
+        requests_per_second, min_delay, jitter: delays between requests to
+        one domain (see RateLimiter); by default there are none.
+        respect_robots: check robots.txt before each page and honour its
+        Crawl-delay.
+        user_agent: User-Agent header of all requests.
+        rotate_user_agents: take the User-Agent of each page in turns from
+        user_agents (DEFAULT_USER_AGENTS if not given) instead.
+        max_retries, backoff_base, backoff_max: on a temporary error
+        (RETRY_STATUSES, timeout, connection error) the page is retried up
+        to max_retries times after backoff_base * 2**attempt seconds
+        (at most backoff_max; a longer Retry-After header wins).
+        """
+        if max_retries < 0 or backoff_base < 0 or backoff_max < 0:
+            raise ValueError("retry settings must not be negative")
         self.max_concurrent = max_concurrent
         self.max_depth = max_depth
         self._session = None
         self._sites = None
         self.parser = HTMLParser()
         self.semaphores = SemaphoreManager(max_concurrent, max_per_domain)
+        self.rate_limiter = RateLimiter(
+            requests_per_second,
+            per_domain=True,
+            jitter=jitter,
+            min_delay=min_delay,
+        )
+
+        self.user_agent = user_agent
+        self.rotate_user_agents = rotate_user_agents
+        self.user_agents = list(user_agents or self.DEFAULT_USER_AGENTS)
+        self._user_agent_cycle = itertools.cycle(self.user_agents)
+        self.robots = RobotsParser(user_agent) if respect_robots else None
+        self.max_retries = max_retries
+        self.backoff_base = backoff_base
+        self.backoff_max = backoff_max
+        self.monitor = RequestMonitor()
+        self._retries = 0
 
         # Crawl state, reset by every crawl() call
         self.visited_urls: set[str] = set()
         self.processed_urls: dict[str, dict] = {}
         self.failed_urls: dict[str, str] = {}
+        self.blocked_urls: dict[str, str] = {}  # url -> blocked User-Agent
 
     def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -63,6 +126,7 @@ class AsyncCrawler:
             self._session = aiohttp.ClientSession(
                 connector=self._connector,
                 timeout=self._timeout,
+                headers={"User-Agent": self.user_agent},
             )
         return self._session
 
@@ -89,7 +153,9 @@ class AsyncCrawler:
         Progress is printed every progress_interval seconds; None disables it.
 
         Returns processed_urls: {url: parsed page}. Pages that failed are
-        in failed_urls, every page that was fetched is in visited_urls.
+        in failed_urls, pages forbidden by robots.txt are in blocked_urls
+        (they do not count towards max_pages), every page that was fetched
+        is in visited_urls.
         """
         if exclude_patterns is None:
             exclude_patterns = self.DEFAULT_EXCLUDE_PATTERNS
@@ -106,12 +172,17 @@ class AsyncCrawler:
         self.visited_urls = set()
         self.processed_urls = {}
         self.failed_urls = {}
+        self.blocked_urls = {}
+        self.monitor = RequestMonitor()
+        self._retries = 0
+        if self.robots is not None:
+            # robots.txt is downloaded through our session (connections,
+            # User-Agent); the session is created here, inside the loop.
+            self.robots.session = self._get_session()
 
         start_urls = [self._canonical_url(url) for url in start_urls]
         self._allowed_domains = (
-            {urlparse(url).netloc for url in start_urls}
-            if same_domain_only
-            else None
+            {urlparse(url).netloc for url in start_urls} if same_domain_only else None
         )
         for url in start_urls:
             if not self._enqueue(url, depth=0, check_patterns=False):
@@ -140,11 +211,16 @@ class AsyncCrawler:
         return {
             "processed": queue_stats["processed"],
             "failed": queue_stats["failed"],
+            "blocked": len(self.blocked_urls),
             "queued": queue_stats["queued"],
             "in_progress": queue_stats["in_progress"],
             "active_requests": self.semaphores.get_stats()["active"],
             "elapsed": elapsed,
             "pages_per_sec": done / elapsed if elapsed > 0 else 0.0,
+            "retries": self._retries,
+            # requests, current_rps, avg_rps, avg_interval, min_interval,
+            # avg_wait (see RequestMonitor)
+            **self.monitor.get_stats(),
         }
 
     def _format_progress(self) -> str:
@@ -153,9 +229,15 @@ class AsyncCrawler:
             f"processed: {s['processed']} | queued: {s['queued']} | "
             f"in progress: {s['in_progress']} "
             f"(downloading: {s['active_requests']}) | "
-            f"errors: {s['failed']} | "
-            f"{s['pages_per_sec']:.1f} pages/s | {s['elapsed']:.1f} s"
+            f"errors: {s['failed']} | blocked: {s['blocked']} | "
+            f"{s['current_rps']:.1f} req/s | "
+            f"avg interval: {self._format_seconds(s['avg_interval'])} | "
+            f"{s['elapsed']:.1f} s"
         )
+
+    @staticmethod
+    def _format_seconds(seconds: float | None) -> str:
+        return "-" if seconds is None else f"{seconds:.2f} s"
 
     async def _report_progress(self, interval: float):
         """Print the progress line every `interval` seconds until cancelled."""
@@ -166,10 +248,16 @@ class AsyncCrawler:
     async def _crawl_worker(self):
         queue = self._crawl_queue
         while (url := await queue.get_next()) is not None:
-            self._start_page(url)
             depth = self._depths[url]
+            # One User-Agent per page: robots.txt is checked for the same
+            # User-Agent that will download the page.
+            user_agent = self._next_user_agent()
             try:
-                page = await self._process_page(url, depth)
+                if not await self._robots_allows(url, user_agent):
+                    self._block(url, user_agent)
+                    continue
+                self._start_page(url)
+                page = await self._process_page(url, depth, user_agent)
             except Exception as e:
                 error = self._describe_error(e)
                 logger.warning("Failed %s: %s", url, error)
@@ -180,6 +268,22 @@ class AsyncCrawler:
                 self.processed_urls[url] = page
                 queue.mark_processed(url)
 
+    def _next_user_agent(self) -> str:
+        if self.rotate_user_agents:
+            return next(self._user_agent_cycle)
+        return self.user_agent
+
+    async def _robots_allows(self, url: str, user_agent: str) -> bool:
+        if self.robots is None:
+            return True
+        await self.robots.fetch_robots(url)  # once per site, then cached
+        return self.robots.can_fetch(url, user_agent)
+
+    def _block(self, url: str, user_agent: str):
+        logger.info("Blocked by robots.txt for %s: %s", user_agent, url)
+        self.blocked_urls[url] = user_agent
+        self._crawl_queue.mark_skipped(url, "robots.txt")
+
     def _start_page(self, url: str):
         """Count a page taken from the queue and enforce max_pages."""
         self.visited_urls.add(url)
@@ -188,10 +292,14 @@ class AsyncCrawler:
             # Drop everything still waiting; pages in progress finish.
             self._crawl_queue.shutdown(immediate=True)
 
-    async def _process_page(self, url: str, depth: int) -> dict:
-        async with self.semaphores.acquire(url):
-            logger.info("Downloading %s (depth %d)", url, depth)
-            html = await self.fetch_url(url)
+    async def _process_page(
+        self, url: str, depth: int, user_agent: str | None = None
+    ) -> dict:
+        user_agent = user_agent or self.user_agent
+        crawl_delay = 0.0
+        if self.robots is not None:
+            crawl_delay = self.robots.get_crawl_delay(user_agent, url)
+        html = await self._fetch_with_retries(url, depth, user_agent, crawl_delay)
         page = await self.parser.parse_html(html, url)
         page["depth"] = depth
 
@@ -202,9 +310,53 @@ class AsyncCrawler:
                 self._enqueue(link, depth + 1)
         return page
 
-    def _enqueue(
-        self, url: str, depth: int, check_patterns: bool = True
-    ) -> bool:
+    async def _fetch_with_retries(
+        self, url: str, depth: int, user_agent: str, crawl_delay: float
+    ) -> str:
+        domain = urlparse(url).netloc
+        for attempt in range(self.max_retries + 1):
+            # Wait for the domain's turn before taking a semaphore slot,
+            # so a sleeping request does not block other domains.
+            waited = await self.rate_limiter.acquire(domain, delay=crawl_delay)
+            self.monitor.record_wait(waited)
+            try:
+                async with self.semaphores.acquire(url):
+                    logger.info("Downloading %s (depth %d)", url, depth)
+                    self.monitor.record_request(domain)
+                    return await self.fetch_url(url, user_agent)
+            except Exception as e:
+                if attempt == self.max_retries or not self._is_retryable(e):
+                    raise
+                delay = self._backoff_delay(attempt, e)
+                self._retries += 1
+                logger.warning(
+                    "Retry %d/%d for %s in %.1f s: %s",
+                    attempt + 1,
+                    self.max_retries,
+                    url,
+                    delay,
+                    self._describe_error(e),
+                )
+                await asyncio.sleep(delay)
+
+    def _is_retryable(self, error: Exception) -> bool:
+        if isinstance(error, aiohttp.ClientResponseError):
+            return error.status in self.RETRY_STATUSES
+        if isinstance(error, aiohttp.ClientConnectorDNSError):
+            return False  # the domain does not exist; retrying will not help
+        return isinstance(error, (TimeoutError, aiohttp.ClientConnectionError))
+
+    def _backoff_delay(self, attempt: int, error: Exception) -> float:
+        """Exponential backoff: base, 2*base, 4*base, ... up to backoff_max."""
+        delay = min(self.backoff_max, self.backoff_base * 2**attempt)
+        # 429/503 may say how long to wait in seconds: Retry-After: 10
+        headers = getattr(error, "headers", None) or {}
+        retry_after = headers.get("Retry-After", "")
+        if retry_after.isdigit():
+            delay = max(delay, min(float(retry_after), self.backoff_max))
+        return delay
+
+    def _enqueue(self, url: str, depth: int, check_patterns: bool = True) -> bool:
         """Queue a URL if it passes all filters; return True if queued."""
         url = self._canonical_url(url)
         if depth > self._crawl_max_depth:
@@ -266,9 +418,7 @@ class AsyncCrawler:
             try:
                 compiled.append(re.compile(pattern, re.IGNORECASE))
             except re.error as e:
-                raise ValueError(
-                    f"Invalid {kind} pattern {pattern!r}: {e}"
-                ) from e
+                raise ValueError(f"Invalid {kind} pattern {pattern!r}: {e}") from e
         return compiled
 
     @staticmethod
@@ -315,8 +465,10 @@ class AsyncCrawler:
             finally:
                 self._queue.task_done()
 
-    async def fetch_url(self, url: str) -> str:
-        async with self._get_session().get(url) as resp:
+    async def fetch_url(self, url: str, user_agent: str | None = None) -> str:
+        """Download a page; user_agent overrides the session's User-Agent."""
+        headers = {"User-Agent": user_agent} if user_agent else None
+        async with self._get_session().get(url, headers=headers) as resp:
             resp.raise_for_status()
             site = await resp.text()
         return site
@@ -503,8 +655,6 @@ class HTMLParser:
                 ]
                 lists[list_type].append(list_items)
         return lists
-
-
 
 
 DEMO_URLS = [
@@ -713,5 +863,102 @@ async def demo_day3():
     print(f"Saved to:    {path}")
 
 
+# --- Day 4: politeness demo ------------------------------------------------
+
+# Its robots.txt forbids /lessons/ and /faq/, and the home page links there.
+POLITE_DEMO_START_URL = "https://www.scrapethissite.com/"
+POLITE_DEMO_MAX_PAGES = 20
+
+
+async def demo_day4():
+    """Day 4 demo: robots.txt, rate limiting and delay statistics."""
+    logging.basicConfig(
+        level=logging.WARNING,
+        format="%(asctime)s %(levelname)-7s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    crawler = AsyncCrawler(
+        max_concurrent=5,
+        max_depth=2,
+        requests_per_second=2.0,  # 2 requests per second
+        respect_robots=True,
+        min_delay=0.5,  # at least 0.5 s between requests
+        user_agent="MyBot/1.0",
+    )
+    expected = max(1 / 2.0, 0.5)
+    print(f"Start URL: {POLITE_DEMO_START_URL}")
+    print(
+        f"User-Agent: {crawler.user_agent}, 2 req/s, min_delay 0.5 s, "
+        f"max_pages={POLITE_DEMO_MAX_PAGES}\n"
+    )
+    try:
+        results = await crawler.crawl(
+            start_urls=[POLITE_DEMO_START_URL],
+            max_pages=POLITE_DEMO_MAX_PAGES,
+            same_domain_only=True,
+        )
+        robots = await crawler.robots.fetch_robots(POLITE_DEMO_START_URL)
+    finally:
+        await crawler.close()
+    stats = crawler.get_crawl_stats()
+
+    print("\n=== robots.txt ===")
+    print(f"{robots['robots_url']}: HTTP {robots['status']}, {robots['mode']}")
+    for group in robots["groups"]:
+        rules = ", ".join(
+            f"{'Allow' if rule['allow'] else 'Disallow'} {rule['path']}"
+            for rule in group["rules"]
+        )
+        print(f"  User-agent {', '.join(group['user_agents'])}: {rules or '-'}")
+    crawl_delay = crawler.robots.get_crawl_delay(
+        crawler.user_agent, POLITE_DEMO_START_URL
+    )
+    print(f"  Crawl-delay for {crawler.user_agent}: {crawl_delay or 'not set'}")
+
+    print("\n=== Blocked by robots.txt ===")
+    for url, user_agent in crawler.blocked_urls.items():
+        print(f"  {url} ({user_agent})")
+    if not crawler.blocked_urls:
+        print("  none")
+
+    fmt = AsyncCrawler._format_seconds
+    print("\n=== Crawl summary ===")
+    print(f"Processed:     {len(results)} pages")
+    print(f"Failed:        {len(crawler.failed_urls)}")
+    for url, error in crawler.failed_urls.items():
+        print(f"  {url}: {error}")
+    print(f"Blocked:       {stats['blocked']}")
+    print(f"Requests:      {stats['requests']} (retries: {stats['retries']})")
+    print(f"Average speed: {stats['avg_rps']:.2f} req/s")
+    print(
+        f"Interval:      avg {fmt(stats['avg_interval'])}, "
+        f"min {fmt(stats['min_interval'])} (expected >= {expected:.2f} s)"
+    )
+    print(f"Rate limiter:  avg wait {fmt(stats['avg_wait'])} per request")
+    print(f"Time:          {stats['elapsed']:.1f} s")
+
+    path = RESULTS_DIR / f"crawl_day4_{time.strftime('%Y%m%d_%H%M%S')}.json"
+    await save_results(
+        path,
+        {
+            "start_urls": [POLITE_DEMO_START_URL],
+            "settings": {
+                "max_depth": crawler.max_depth,
+                "max_pages": POLITE_DEMO_MAX_PAGES,
+                "requests_per_second": 2.0,
+                "min_delay": 0.5,
+                "user_agent": crawler.user_agent,
+            },
+            "robots": robots,
+            "stats": stats,
+            "pages": results,
+            "failed": crawler.failed_urls,
+            "blocked": crawler.blocked_urls,
+        },
+    )
+    print(f"Saved to:      {path}")
+
+
 if __name__ == "__main__":
-    asyncio.run(demo_day3())
+    asyncio.run(demo_day4())
