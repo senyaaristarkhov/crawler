@@ -179,6 +179,23 @@ class RateLimiter:
         await asyncio.sleep(wait_time)
         return wait_time
 
+    def pause(self, domain: str = None, seconds: float = 0.0):
+        """Hold back the next requests for at least `seconds`.
+
+        Used after HTTP 429: the whole domain slows down, not only the
+        request that got the error. Requests that already reserved an
+        earlier slot are not affected.
+        """
+        until = time.monotonic() + seconds
+        if self.per_domain:
+            if domain is None:
+                raise ValueError("domain must be provided when per_domain is True")
+            self._domain_timestamps[domain] = max(
+                self._domain_timestamps[domain], until
+            )
+        else:
+            self._global_timestamp = max(self._global_timestamp, until)
+
     def _interval(self, delay: float) -> float:
         rate_gap = 0.0
         if self.requests_per_second is not None:

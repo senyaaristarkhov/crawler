@@ -1,4 +1,5 @@
-"""Tests for HTMLParser, AsyncCrawler, CrawlerQueue and day 4 politeness.
+"""Tests for HTMLParser, AsyncCrawler, CrawlerQueue, day 4 politeness
+and day 5 error handling.
 
 All tests work offline: HTML is given as strings, and network calls
 are replaced with stubs (a fake site is a dict {url: html}).
@@ -13,7 +14,21 @@ import aiohttp
 import pytest
 from bs4 import BeautifulSoup
 
+from circuit_breaker import CircuitBreaker
+from errors import (
+    CrawlerError,
+    NetworkError,
+    ParseError,
+    PermanentError,
+    RateLimitError,
+    RequestTimeoutError,
+    ServerError,
+    TransientError,
+    classify_error,
+    describe_error,
+)
 from main import AsyncCrawler, HTMLParser
+from retry import RetryPolicy, RetryStrategy
 from utils import (
     CrawlerQueue,
     RateLimiter,
@@ -322,7 +337,7 @@ def run_crawl(site: dict[str, str], start_urls: list[str], **crawl_kwargs):
     crawler = AsyncCrawler(max_concurrent=3, max_depth=max_depth)
     fetches = Counter()
 
-    async def fake_fetch_url(url, user_agent=None):
+    async def fake_fetch_url(url, user_agent=None, timeout=None):
         fetches[url] += 1
         await asyncio.sleep(0)  # let other workers run, like real I/O
         if url not in site:
@@ -790,7 +805,7 @@ class TestSemaphoreManager:
         )
         active = peak = 0
 
-        async def fake_fetch_url(url, user_agent=None):
+        async def fake_fetch_url(url, user_agent=None, timeout=None):
             nonlocal active, peak
             active += 1
             peak = max(peak, active)
@@ -1104,7 +1119,7 @@ def run_polite_crawl(
 
     fetched = []
 
-    async def fake_fetch_url(url, user_agent=None):
+    async def fake_fetch_url(url, user_agent=None, timeout=None):
         fetched.append((url, user_agent, time.monotonic()))
         await asyncio.sleep(0)
         if fetch is not None:
@@ -1199,7 +1214,7 @@ class TestRobotsBlocking:
 
         crawler.robots = RobotsParser(fetcher=robots_fetcher)
 
-        async def fake_fetch_url(url, user_agent=None):
+        async def fake_fetch_url(url, user_agent=None, timeout=None):
             raise AssertionError("must not download anything")
 
         crawler.fetch_url = fake_fetch_url
@@ -1304,7 +1319,15 @@ def http_error(status: int, headers: dict | None = None):
     return aiohttp.ClientResponseError(None, (), status=status, headers=headers)
 
 
-class TestBackoff:
+def fast_retries(**kwargs) -> RetryStrategy:
+    """RetryStrategy with tiny pauses, so tests run fast."""
+    kwargs.setdefault("base_delay", 0.01)
+    return RetryStrategy(**kwargs)
+
+
+class TestCrawlerRetries:
+    """AsyncCrawler + RetryStrategy (day 5, item 4)."""
+
     def test_temporary_error_is_retried(self):
         answers = [http_error(503), asyncio.TimeoutError(), page()]
 
@@ -1315,14 +1338,15 @@ class TestBackoff:
             return answer
 
         crawler, results, fetched = run_polite_crawl(
-            {}, fetch=fetch, backoff_base=0.01
+            {}, fetch=fetch, retry_strategy=fast_retries()
         )
         assert list(results) == ["https://s.com/"]
         assert len(fetched) == 3
         assert crawler.get_crawl_stats()["retries"] == 2
+        assert crawler.error_details == {}
 
     def test_not_found_is_not_retried(self):
-        crawler, _, fetched = run_polite_crawl({}, backoff_base=0.01)
+        crawler, _, fetched = run_polite_crawl({}, retry_strategy=fast_retries())
         assert len(fetched) == 1
         assert crawler.failed_urls == {"https://s.com/": "HTTP 404"}
 
@@ -1331,51 +1355,690 @@ class TestBackoff:
             raise http_error(503)
 
         crawler, _, fetched = run_polite_crawl(
-            {}, fetch=fetch, max_retries=2, backoff_base=0.01
+            {}, fetch=fetch, retry_strategy=fast_retries(max_retries=2)
         )
         assert len(fetched) == 3  # 1 try + 2 retries
         assert crawler.failed_urls == {"https://s.com/": "HTTP 503"}
 
-    def test_waits_longer_after_each_error(self):
+    def test_error_details_are_saved(self):
+        async def fetch(url):
+            raise http_error(503)
+
+        crawler, _, _ = run_polite_crawl(
+            {}, fetch=fetch, retry_strategy=fast_retries(max_retries=2)
+        )
+        assert crawler.error_details == {
+            "https://s.com/": {
+                "type": "TransientError",
+                "message": "HTTP 503",
+                "status": 503,
+                "attempts": 3,
+                "depth": 0,
+                "cause": "ClientResponseError",
+            }
+        }
+
+    def test_server_error_gets_fewer_retries(self):
         async def fetch(url):
             raise http_error(500)
 
+        crawler, _, fetched = run_polite_crawl(
+            {}, fetch=fetch, retry_strategy=fast_retries()
+        )
+        assert len(fetched) == 2  # default policy: 1 retry for HTTP 500
+        assert crawler.error_details["https://s.com/"]["type"] == "ServerError"
+
+    def test_waits_longer_after_each_error(self):
+        async def fetch(url):
+            raise http_error(503)
+
         _, _, fetched = run_polite_crawl(
-            {}, fetch=fetch, max_retries=3, backoff_base=0.05
+            {}, fetch=fetch, retry_strategy=fast_retries(base_delay=0.05)
         )
         # 0.05, 0.1, 0.2 s
         for gap, expected in zip(gaps([t for *_, t in fetched]), [0.05, 0.1, 0.2]):
             assert gap >= expected - TOLERANCE
 
-    @pytest.mark.parametrize(
-        "attempt, expected", [(0, 1.0), (1, 2.0), (2, 4.0), (3, 8.0), (5, 10.0)]
-    )
-    def test_backoff_delay_doubles_up_to_max(self, attempt, expected):
-        crawler = AsyncCrawler(backoff_base=1.0, backoff_max=10.0)
-        assert crawler._backoff_delay(attempt, http_error(503)) == expected
+    def test_retry_goes_through_rate_limiter(self):
+        answers = [http_error(503), page()]
 
-    def test_retry_after_header_is_honoured(self):
-        crawler = AsyncCrawler(backoff_base=1.0, backoff_max=30.0)
-        error = http_error(429, {"Retry-After": "7"})
-        assert crawler._backoff_delay(0, error) == 7.0
-        huge = http_error(429, {"Retry-After": "3600"})
-        assert crawler._backoff_delay(0, huge) == 30.0
+        async def fetch(url):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
 
+        _, _, fetched = run_polite_crawl(
+            {}, fetch=fetch, min_delay=0.2, retry_strategy=fast_retries()
+        )
+        # backoff is 0.01 s, but the domain allows a request every 0.2 s
+        assert gaps([t for *_, t in fetched])[0] >= 0.2 - TOLERANCE
+
+    def test_unknown_error_is_not_retried(self):
+        async def fetch(url):
+            raise ValueError("bug")
+
+        crawler, _, fetched = run_polite_crawl(
+            {}, fetch=fetch, retry_strategy=fast_retries()
+        )
+        assert len(fetched) == 1
+        assert crawler.failed_urls == {"https://s.com/": "ValueError: bug"}
+        assert crawler.error_details["https://s.com/"]["cause"] is None
+
+
+# --- Day 5: errors, retries, timeouts, circuit breaker ----------------------
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    """Pauses of RetryStrategy are recorded instead of waited for."""
+    import retry
+
+    recorded = []
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(seconds):
+        recorded.append(seconds)
+        await real_sleep(0)
+
+    monkeypatch.setattr(retry.asyncio, "sleep", fake_sleep)
+    return recorded
+
+
+def scripted(*answers):
+    """Async fetch(url) that returns or raises the answers in turn.
+
+    The last answer repeats. Exception classes (or factories) are called
+    to get a fresh exception for every attempt.
+    """
+    calls = []
+
+    async def fetch(url):
+        calls.append(url)
+        answer = answers[min(len(calls), len(answers)) - 1]
+        if callable(answer):
+            answer = answer()
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    return fetch, calls
+
+
+def run_strategy(strategy: RetryStrategy, fetch, url: str = "https://a.com/"):
+    return asyncio.run(strategy.execute_with_retry(fetch, url))
+
+
+def e503():
+    return http_error(503)
+
+
+class TestErrorClassification:
     @pytest.mark.parametrize(
-        "error, retryable",
+        "status, error_type",
         [
-            (http_error(429), True),
-            (http_error(503), True),
-            (http_error(404), False),
-            (http_error(403), False),
-            (asyncio.TimeoutError(), True),
-            (aiohttp.ServerDisconnectedError(), True),
-            (ValueError("bad html"), False),
+            (400, PermanentError),
+            (401, PermanentError),
+            (403, PermanentError),
+            (404, PermanentError),
+            (410, PermanentError),
+            (408, TransientError),
+            (429, RateLimitError),
+            (500, ServerError),
+            (502, TransientError),
+            (503, TransientError),
+            (504, TransientError),
+            (599, TransientError),  # unknown 5xx: temporary
         ],
     )
-    def test_which_errors_are_retried(self, error, retryable):
-        assert AsyncCrawler()._is_retryable(error) is retryable
+    def test_http_status(self, status, error_type):
+        error = classify_error(http_error(status), "https://a.com/")
+        assert type(error) is error_type
+        assert error.status == status
+        assert error.url == "https://a.com/"
+        assert str(error) == f"HTTP {status}"
 
-    def test_invalid_retry_settings(self):
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            asyncio.TimeoutError(),
+            aiohttp.ServerTimeoutError("read timeout"),
+            aiohttp.ConnectionTimeoutError("connect timeout"),
+        ],
+    )
+    def test_timeouts(self, raw):
+        error = classify_error(raw)
+        assert type(error) is RequestTimeoutError
+        assert isinstance(error, TransientError)
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            aiohttp.ClientConnectionError("refused"),
+            aiohttp.ServerDisconnectedError(),
+            ConnectionRefusedError(),
+        ],
+    )
+    def test_network_errors(self, raw):
+        assert type(classify_error(raw)) is NetworkError
+
+    def test_decode_error_is_parse_error(self):
+        raw = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        assert type(classify_error(raw)) is ParseError
+
+    def test_unknown_error_is_not_classified(self):
+        assert classify_error(ValueError("bug")) is None
+
+    def test_retry_after_seconds(self):
+        error = classify_error(http_error(429, {"Retry-After": "7"}))
+        assert error.retry_after == 7.0
+
+    def test_retry_after_date_is_ignored(self):
+        headers = {"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}
+        assert classify_error(http_error(503, headers)).retry_after is None
+
+    def test_own_error_passes_through(self):
+        error = PermanentError("HTTP 404", status=404)
+        assert classify_error(error, "https://a.com/") is error
+        assert error.url == "https://a.com/"
+
+    @pytest.mark.parametrize(
+        "error, text",
+        [
+            (PermanentError("HTTP 404"), "HTTP 404"),
+            (ValueError("bad"), "ValueError: bad"),
+            (asyncio.TimeoutError(), "TimeoutError"),
+        ],
+    )
+    def test_describe_error(self, error, text):
+        assert describe_error(error) == text
+
+
+class TestRetryStrategy:
+    def test_timeout_is_retried(self, sleeps):
+        fetch, calls = scripted(asyncio.TimeoutError, "ok")
+        assert run_strategy(RetryStrategy(), fetch) == "ok"
+        assert len(calls) == 2
+        assert sleeps == [1.0]
+
+    def test_503_is_retried(self, sleeps):
+        fetch, calls = scripted(e503, e503, "ok")
+        assert run_strategy(RetryStrategy(), fetch) == "ok"
+        assert len(calls) == 3
+        assert sleeps == [1.0, 2.0]
+
+    @pytest.mark.parametrize("status", [401, 403, 404])
+    def test_permanent_error_is_not_retried(self, sleeps, status):
+        fetch, calls = scripted(lambda: http_error(status))
+        with pytest.raises(PermanentError) as info:
+            run_strategy(RetryStrategy(), fetch)
+        assert len(calls) == 1
+        assert sleeps == []
+        # the original aiohttp error is kept
+        assert isinstance(info.value.__cause__, aiohttp.ClientResponseError)
+
+    def test_gives_up_after_max_retries(self, sleeps):
+        fetch, calls = scripted(e503)
+        with pytest.raises(TransientError):
+            run_strategy(RetryStrategy(max_retries=3), fetch)
+        assert len(calls) == 4  # 1 try + 3 retries
+
+    def test_exponential_backoff(self, sleeps):
+        fetch, _ = scripted(e503)
+        strategy = RetryStrategy(
+            max_retries=5, backoff_factor=3.0, base_delay=0.5, max_delay=10.0
+        )
+        with pytest.raises(TransientError):
+            run_strategy(strategy, fetch)
+        assert sleeps == [0.5, 1.5, 4.5, 10.0, 10.0]  # capped by max_delay
+
+    def test_500_gets_one_retry(self, sleeps):
+        fetch, calls = scripted(lambda: http_error(500))
+        with pytest.raises(ServerError):
+            run_strategy(RetryStrategy(), fetch)
+        assert len(calls) == 2
+
+    def test_429_gets_longer_pauses(self, sleeps):
+        fetch, _ = scripted(lambda: http_error(429))
+        with pytest.raises(RateLimitError):
+            run_strategy(RetryStrategy(), fetch)
+        assert sleeps == [5.0, 10.0, 20.0]
+
+    def test_retry_after_is_honoured(self, sleeps):
+        fetch, _ = scripted(lambda: http_error(429, {"Retry-After": "12"}), "ok")
+        assert run_strategy(RetryStrategy(), fetch) == "ok"
+        assert sleeps == [12.0]
+
+    def test_retry_after_is_capped(self):
+        strategy = RetryStrategy(max_delay=30.0)
+        huge = classify_error(http_error(429, {"Retry-After": "3600"}))
+        assert strategy.get_delay(huge, 0) == 30.0
+
+    def test_network_error_is_retried(self, sleeps):
+        fetch, calls = scripted(lambda: aiohttp.ClientConnectionError("refused"))
+        with pytest.raises(NetworkError):
+            run_strategy(RetryStrategy(), fetch)
+        assert len(calls) == 3  # default policy: 2 retries
+
+    def test_retries_are_counted_per_error_type(self, sleeps):
+        # 3 retries for 503 and timeouts, and 1 for 500, so 5 attempts work
+        fetch, calls = scripted(e503, e503, lambda: http_error(500), e503, "ok")
+        assert run_strategy(RetryStrategy(), fetch) == "ok"
+        assert len(calls) == 5
+        assert sleeps == [1.0, 2.0, 1.0, 4.0]
+
+    def test_custom_retry_on(self, sleeps):
+        fetch, calls = scripted(e503)
+        with pytest.raises(TransientError):
+            run_strategy(RetryStrategy(retry_on=[NetworkError]), fetch)
+        assert len(calls) == 1
+
+    def test_same_settings_without_policies(self, sleeps):
+        fetch, calls = scripted(*[lambda: http_error(500)] * 3, "ok")
+        assert run_strategy(RetryStrategy(policies={}), fetch) == "ok"
+        assert len(calls) == 4
+
+    def test_policy_of_parent_type_is_used(self):
+        strategy = RetryStrategy(
+            policies={TransientError: RetryPolicy(max_retries=1, base_delay=3.0)}
+        )
+        timeout = classify_error(asyncio.TimeoutError())
+        assert strategy.max_retries_for(timeout) == 1
+        assert strategy.get_delay(timeout, 0) == 3.0
+        assert strategy.max_retries_for(classify_error(http_error(404))) == 3
+
+    def test_unknown_error_is_raised_unchanged(self, sleeps):
+        fetch, calls = scripted(lambda: KeyError("bug"))
+        with pytest.raises(KeyError):
+            run_strategy(RetryStrategy(), fetch)
+        assert len(calls) == 1
+
+    def test_coroutine_object_is_rejected(self):
+        async def fetch(url):
+            return "ok"
+
+        coroutine = fetch("https://a.com/")
+        with pytest.raises(TypeError):
+            run_strategy(RetryStrategy(), coroutine)
+        coroutine.close()
+
+    def test_task_example_with_crawler_fetch_url(self, sleeps):
+        crawler = AsyncCrawler()
+        crawler.fetch_url, calls = scripted(asyncio.TimeoutError, e503, "<html/>")
+        retry_strategy = RetryStrategy(
+            max_retries=3,
+            backoff_factor=2.0,
+            retry_on=[TransientError, NetworkError],
+        )
+        result = asyncio.run(
+            retry_strategy.execute_with_retry(crawler.fetch_url, "https://e.com")
+        )
+        assert result == "<html/>"
+        assert len(calls) == 3
+
+    def test_attempts_are_logged(self, sleeps, caplog):
+        fetch, _ = scripted(e503, "ok")
+        with caplog.at_level(logging.INFO, logger="retry"):
+            run_strategy(RetryStrategy(), fetch, "https://a.com/x")
+        assert (
+            "TransientError on https://a.com/x (attempt 1): HTTP 503 "
+            "-> retry 1/3 in 1.0 s" in caplog.text
+        )
+        assert "Result for https://a.com/x: success after 1 retry" in caplog.text
+
+    def test_final_failure_is_logged(self, sleeps, caplog):
+        fetch, _ = scripted(lambda: http_error(404))
+        with caplog.at_level(logging.WARNING, logger="retry"):
+            with pytest.raises(PermanentError):
+                run_strategy(RetryStrategy(), fetch, "https://a.com/x")
+        assert (
+            "Result for https://a.com/x: failure, PermanentError (HTTP 404), "
+            "not retryable (1 attempt" in caplog.text
+        )
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"max_retries": -1},
+            {"backoff_factor": 0.5},
+            {"base_delay": -1},
+            {"max_delay": -1},
+        ],
+    )
+    def test_invalid_settings(self, kwargs):
         with pytest.raises(ValueError):
-            AsyncCrawler(max_retries=-1)
+            RetryStrategy(**kwargs)
+
+    def test_raw_error_types_are_rejected(self):
+        with pytest.raises(TypeError):
+            RetryStrategy(retry_on=[TimeoutError])
+        with pytest.raises(TypeError):
+            RetryStrategy(policies={TimeoutError: RetryPolicy()})
+        with pytest.raises(ValueError):
+            RetryPolicy(max_retries=-1)
+
+
+class TestRetryStats:
+    def test_counts(self, sleeps):
+        strategy = RetryStrategy()
+
+        async def scenario():
+            cases = [
+                ("https://a.com/flaky", scripted(e503, e503, "ok")[0]),
+                ("https://a.com/404", scripted(lambda: http_error(404))[0]),
+                ("https://a.com/down", scripted(e503)[0]),
+                ("https://a.com/bug", scripted(lambda: KeyError("bug"))[0]),
+            ]
+            for url, fetch in cases:
+                try:
+                    await strategy.execute_with_retry(fetch, url)
+                except Exception:
+                    pass
+
+        asyncio.run(scenario())
+        stats = strategy.stats.as_dict()
+        assert stats["calls"] == 4
+        assert stats["succeeded"] == 1
+        assert stats["failed"] == 3
+        assert stats["succeeded_after_retry"] == 1
+        assert stats["errors_by_type"] == {
+            "TransientError": 2 + 4,
+            "PermanentError": 1,
+            "KeyError": 1,
+        }
+        assert stats["retries"] == 2 + 3
+        assert stats["permanent_errors"] == {"https://a.com/404": "HTTP 404"}
+
+    def test_average_retry_time(self):
+        fetch, _ = scripted(e503, e503, "ok")
+        strategy = RetryStrategy(base_delay=0.05)
+        run_strategy(strategy, fetch)
+        # pauses are 0.05 and 0.1 s, the attempts themselves take ~0 s
+        assert strategy.stats.as_dict()["avg_retry_time"] == pytest.approx(
+            0.075, abs=TOLERANCE
+        )
+
+    def test_no_retries_no_average(self):
+        fetch, _ = scripted("ok")
+        strategy = RetryStrategy()
+        run_strategy(strategy, fetch)
+        assert strategy.stats.as_dict()["avg_retry_time"] is None
+
+    def test_reset(self, sleeps):
+        fetch, _ = scripted(e503, "ok")
+        strategy = RetryStrategy()
+        run_strategy(strategy, fetch)
+        strategy.reset_stats()
+        assert strategy.stats.as_dict()["calls"] == 0
+
+    def test_crawler_error_stats(self):
+        site = {
+            "https://s.com/": page("/flaky", "/missing", "/down"),
+            "https://s.com/flaky": page(),
+        }
+        flaky, _ = scripted(e503, site["https://s.com/flaky"])
+        down, _ = scripted(e503)
+
+        async def fetch(url):
+            if url.endswith("/flaky"):
+                return await flaky(url)
+            if url.endswith("/down"):
+                return await down(url)
+            if url in site:
+                return site[url]
+            raise http_error(404)
+
+        crawler, results, _ = run_polite_crawl(
+            {}, fetch=fetch, retry_strategy=fast_retries(max_retries=2)
+        )
+        stats = crawler.get_error_stats()
+        assert set(results) == {"https://s.com/", "https://s.com/flaky"}
+        assert stats["succeeded_after_retry"] == 1
+        assert stats["permanent_errors"] == {"https://s.com/missing": "HTTP 404"}
+        assert stats["failed_by_type"] == {"PermanentError": 1, "TransientError": 1}
+        assert stats["errors_by_type"] == {"TransientError": 1 + 3, "PermanentError": 1}
+        assert crawler.get_crawl_stats()["retries"] == 1 + 2
+
+    def test_stats_are_reset_by_each_crawl(self):
+        strategy = fast_retries()
+        for _ in range(2):
+            crawler, _, _ = run_polite_crawl(CHAIN_SITE, retry_strategy=strategy)
+            assert crawler.get_error_stats()["calls"] == 4  # not 8
+
+
+class TestTimeouts:
+    def test_timeouts_grow_with_attempts(self):
+        crawler = AsyncCrawler(
+            total_timeout=10, connect_timeout=2, read_timeout=4, timeout_growth=2
+        )
+        timeouts = [crawler._make_timeout(attempt) for attempt in (1, 2, 3)]
+        assert [t.total for t in timeouts] == [10, 20, 40]
+        assert [t.connect for t in timeouts] == [2, 4, 8]
+        assert [t.sock_read for t in timeouts] == [4, 8, 16]
+
+    def test_no_limit_stays_no_limit(self):
+        crawler = AsyncCrawler(total_timeout=None, timeout_growth=2)
+        assert crawler._make_timeout(3).total is None
+
+    def test_retries_get_longer_timeouts(self):
+        crawler = AsyncCrawler(retry_strategy=fast_retries())
+        totals = []
+        answers, _ = scripted(asyncio.TimeoutError, asyncio.TimeoutError, page())
+
+        async def fake_fetch_url(url, user_agent=None, timeout=None):
+            totals.append(timeout.total)
+            return await answers(url)
+
+        crawler.fetch_url = fake_fetch_url
+        results = asyncio.run(crawler.crawl(["https://s.com/"], progress_interval=None))
+        assert list(results) == ["https://s.com/"]
+        assert totals == [30.0, 45.0, 67.5]  # timeout_growth=1.5
+
+    def test_timeout_error_in_crawl(self):
+        async def fetch(url):
+            raise asyncio.TimeoutError()
+
+        crawler, _, fetched = run_polite_crawl(
+            {}, fetch=fetch, retry_strategy=fast_retries()
+        )
+        assert len(fetched) == 4
+        details = crawler.error_details["https://s.com/"]
+        assert details["type"] == "RequestTimeoutError"
+        assert details["cause"] == "TimeoutError"
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{"total_timeout": 0}, {"read_timeout": -1}, {"timeout_growth": 0.5}],
+    )
+    def test_invalid_settings(self, kwargs):
+        with pytest.raises(ValueError):
+            AsyncCrawler(**kwargs)
+
+
+class TestRateLimitPause:
+    def test_pause_holds_back_next_request(self):
+        async def scenario():
+            limiter = RateLimiter(requests_per_second=None)
+            limiter.pause("a.com", 0.1)
+            return await limiter.acquire("a.com")
+
+        assert asyncio.run(scenario()) >= 0.1 - TOLERANCE
+
+    def test_429_slows_down_the_whole_domain(self):
+        site = {"https://s.com/": page(*[f"/{i}" for i in range(6)])}
+        site.update({f"https://s.com/{i}": page() for i in range(6)})
+        got_429 = []
+
+        async def fetch(url):
+            await asyncio.sleep(0.02)
+            if url.endswith("/1") and not got_429:
+                got_429.append(time.monotonic())
+                raise http_error(429)
+            return site[url]
+
+        strategy = fast_retries(policies={RateLimitError: RetryPolicy(base_delay=0.2)})
+        _, results, fetched = run_polite_crawl(
+            {}, fetch=fetch, retry_strategy=strategy, max_concurrent=2
+        )
+        assert len(results) == 7
+        pause_end = got_429[0] + 0.2 - TOLERANCE
+        started_later = [t for *_, t in fetched if t > got_429[0]]
+        assert len(started_later) >= 3  # the other pages came after the 429
+        # Only a request of the other worker that had already reserved its
+        # rate limiter slot before the 429 may go before the pause ends.
+        assert sum(t < pause_end for t in started_later) <= 1
+
+
+async def breaker_request(breaker: CircuitBreaker, domain: str, error=None):
+    """One request through the breaker that ends with `error` (or success)."""
+    try:
+        async with breaker.request(domain):
+            if error is not None:
+                raise error
+    except Exception:
+        pass
+
+
+def breaker_after(*errors, **settings) -> CircuitBreaker:
+    """A breaker that has seen requests to d.com ending with `errors`."""
+    breaker = CircuitBreaker(**settings)
+
+    async def scenario():
+        for error in errors:
+            await breaker_request(breaker, "d.com", error)
+
+    asyncio.run(scenario())
+    return breaker
+
+
+class TestCircuitBreaker:
+    def test_opens_after_too_many_failures(self):
+        breaker = breaker_after(
+            e503(), None, e503(), None, failure_rate=0.5, window=4, min_requests=4
+        )
+        assert breaker.get_stats()["d.com"] == {"state": "open", "times_opened": 1}
+
+    def test_waits_for_min_requests(self):
+        breaker = breaker_after(e503(), e503(), window=10, min_requests=3)
+        assert breaker.get_stats()["d.com"]["state"] == "closed"
+
+    def test_not_found_is_not_a_failure(self):
+        breaker = breaker_after(*[http_error(404)] * 5, window=5, min_requests=5)
+        assert breaker.get_stats()["d.com"]["state"] == "closed"
+
+    def test_bugs_are_ignored(self):
+        breaker = breaker_after(*[KeyError("bug")] * 5, window=5, min_requests=5)
+        assert breaker.get_stats()["d.com"]["state"] == "closed"
+
+    def test_other_domains_are_not_blocked(self):
+        breaker = breaker_after(
+            *[e503()] * 2, window=2, min_requests=2, recovery_time=10
+        )
+
+        async def scenario():
+            start = time.monotonic()
+            await breaker_request(breaker, "other.com")
+            return time.monotonic() - start
+
+        assert asyncio.run(scenario()) < TOLERANCE
+
+    def test_open_domain_waits_then_recovers(self):
+        breaker = breaker_after(
+            *[e503()] * 2, window=2, min_requests=2, recovery_time=0.1
+        )
+
+        async def scenario():
+            start = time.monotonic()
+            await breaker_request(breaker, "d.com")  # the trial, succeeds
+            return time.monotonic() - start
+
+        # the breaker was opened before the scenario, so ~0.1 s or a bit less
+        assert asyncio.run(scenario()) > 0.05
+        assert breaker.get_stats()["d.com"]["state"] == "closed"
+
+    def test_half_open_lets_one_trial_through(self):
+        breaker = breaker_after(
+            *[e503()] * 2, window=2, min_requests=2, recovery_time=0.05
+        )
+        entered = []
+
+        async def request(i):
+            async with breaker.request("d.com"):
+                entered.append(time.monotonic())
+                await asyncio.sleep(0.05)
+
+        async def scenario():
+            await asyncio.gather(*(request(i) for i in range(3)))
+
+        asyncio.run(scenario())
+        first, *others = sorted(entered)
+        # the others waited until the trial request finished
+        assert all(moment >= first + 0.05 - TOLERANCE for moment in others)
+        assert breaker.get_stats()["d.com"]["state"] == "closed"
+
+    def test_failed_trial_opens_again(self):
+        breaker = breaker_after(
+            *[e503()] * 3, window=2, min_requests=2, recovery_time=0.01
+        )
+        assert breaker.get_stats()["d.com"] == {"state": "open", "times_opened": 2}
+
+    def test_old_request_does_not_decide_the_trial(self):
+        breaker = CircuitBreaker(window=2, min_requests=2, recovery_time=0.05)
+
+        async def scenario():
+            old_may_end = asyncio.Event()
+
+            async def old_request():  # sent while the domain was closed
+                async with breaker.request("d.com"):
+                    await old_may_end.wait()
+                    raise e503()
+
+            old = asyncio.create_task(old_request())
+            await asyncio.sleep(0)
+            for _ in range(2):
+                await breaker_request(breaker, "d.com", e503())  # -> open
+            async with breaker.request("d.com"):  # the trial
+                old_may_end.set()
+                await asyncio.sleep(0.01)  # the old request fails meanwhile
+            with pytest.raises(aiohttp.ClientResponseError):
+                await old
+
+        asyncio.run(scenario())
+        assert breaker.get_stats()["d.com"] == {"state": "closed", "times_opened": 1}
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"failure_rate": 0},
+            {"failure_rate": 1.5},
+            {"window": 0},
+            {"window": 5, "min_requests": 6},
+            {"recovery_time": -1},
+        ],
+    )
+    def test_invalid_settings(self, kwargs):
+        with pytest.raises(ValueError):
+            CircuitBreaker(**kwargs)
+
+    def test_crawler_blocks_only_the_failing_domain(self):
+        site = {
+            "https://good.com/": page(*[f"/{i}" for i in range(4)]),
+            **{f"https://good.com/{i}": page() for i in range(4)},
+        }
+
+        async def fetch(url):
+            if "bad.com" in url:
+                raise e503()
+            return site[url]
+
+        breaker = CircuitBreaker(window=3, min_requests=3, recovery_time=0.05)
+        crawler, results, _ = run_polite_crawl(
+            {},
+            start_urls=["https://bad.com/", "https://good.com/"],
+            fetch=fetch,
+            retry_strategy=fast_retries(),
+            circuit_breaker=breaker,
+        )
+        assert set(results) == set(site)
+        assert set(crawler.failed_urls) == {"https://bad.com/"}
+        assert crawler.get_error_stats()["circuits_opened"] >= 1

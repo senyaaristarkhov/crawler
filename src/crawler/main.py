@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import itertools
 import json
 import logging
@@ -11,6 +12,17 @@ import aiofiles
 import aiohttp
 from bs4 import BeautifulSoup
 from urllib.parse import urldefrag, urljoin, urlparse
+from circuit_breaker import CircuitBreaker
+from errors import (
+    CrawlerError,
+    NetworkError,
+    RateLimitError,
+    ServerError,
+    TransientError,
+    classify_error,
+    describe_error,
+)
+from retry import RetryPolicy, RetryStrategy
 from utils import (
     CrawlerQueue,
     RateLimiter,
@@ -36,10 +48,6 @@ class AsyncCrawler:
         r")(?:\?|$)",
     )
 
-    # Errors worth retrying: the server is overloaded or the network failed.
-    # Other HTTP errors (404, 403, ...) will not change on a retry.
-    RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
-
     DEFAULT_USER_AGENT = "AsyncCrawler/1.0"
     # Used for rotation when user_agents is not given: names of our own bot,
     # not fake browsers, so sites can still tell who is crawling them.
@@ -61,9 +69,12 @@ class AsyncCrawler:
         user_agent: str = DEFAULT_USER_AGENT,
         rotate_user_agents: bool = False,
         user_agents: list[str] | None = None,
-        max_retries: int = 3,
-        backoff_base: float = 1.0,
-        backoff_max: float = 30.0,
+        retry_strategy: RetryStrategy | None = None,
+        total_timeout: float | None = 30.0,
+        connect_timeout: float | None = 5.0,
+        read_timeout: float | None = 10.0,
+        timeout_growth: float = 1.5,
+        circuit_breaker: CircuitBreaker | None = None,
     ):
         """
         requests_per_second, min_delay, jitter: delays between requests to
@@ -73,17 +84,30 @@ class AsyncCrawler:
         user_agent: User-Agent header of all requests.
         rotate_user_agents: take the User-Agent of each page in turns from
         user_agents (DEFAULT_USER_AGENTS if not given) instead.
-        max_retries, backoff_base, backoff_max: on a temporary error
-        (RETRY_STATUSES, timeout, connection error) the page is retried up
-        to max_retries times after backoff_base * 2**attempt seconds
-        (at most backoff_max; a longer Retry-After header wins).
+        retry_strategy: when and how to retry a failed download
+        (RetryStrategy() if not given: temporary and network errors are
+        retried with exponential backoff, 404/403 are not).
+        total_timeout, connect_timeout, read_timeout: seconds for the whole
+        request, for getting a connection and between two pieces of the
+        answer; None means no limit. Every retry multiplies them by
+        timeout_growth (30 s, 45 s, 67.5 s, ... by default), so a slow
+        server gets more time instead of failing the same way again.
+        circuit_breaker: block a domain for a while when too many of its
+        requests fail (see CircuitBreaker); off by default.
         """
-        if max_retries < 0 or backoff_base < 0 or backoff_max < 0:
-            raise ValueError("retry settings must not be negative")
+        for name, value in [
+            ("total_timeout", total_timeout),
+            ("connect_timeout", connect_timeout),
+            ("read_timeout", read_timeout),
+        ]:
+            if value is not None and value <= 0:
+                raise ValueError(f"{name} must be positive or None")
+        if timeout_growth < 1:
+            raise ValueError("timeout_growth must be at least 1")
         self.max_concurrent = max_concurrent
         self.max_depth = max_depth
         self._session = None
-        self._sites = None
+        self._sites = None  # used only by the day 1 fetch_urls()
         self.parser = HTMLParser()
         self.semaphores = SemaphoreManager(max_concurrent, max_per_domain)
         self.rate_limiter = RateLimiter(
@@ -98,37 +122,50 @@ class AsyncCrawler:
         self.user_agents = list(user_agents or self.DEFAULT_USER_AGENTS)
         self._user_agent_cycle = itertools.cycle(self.user_agents)
         self.robots = RobotsParser(user_agent) if respect_robots else None
-        self.max_retries = max_retries
-        self.backoff_base = backoff_base
-        self.backoff_max = backoff_max
+        self.retry_strategy = retry_strategy or RetryStrategy()
+        self.total_timeout = total_timeout
+        self.connect_timeout = connect_timeout
+        self.read_timeout = read_timeout
+        self.timeout_growth = timeout_growth
+        self.circuit_breaker = circuit_breaker
         self.monitor = RequestMonitor()
-        self._retries = 0
+        self._attempts: Counter[str] = Counter()  # download attempts per URL
 
         # Crawl state, reset by every crawl() call
         self.visited_urls: set[str] = set()
         self.processed_urls: dict[str, dict] = {}
         self.failed_urls: dict[str, str] = {}
+        # url -> type, message, status, attempts, ... of the final error
+        self.error_details: dict[str, dict] = {}
         self.blocked_urls: dict[str, str] = {}  # url -> blocked User-Agent
 
     def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            self._timeout = aiohttp.ClientTimeout(
-                total=30,
-                connect=5,
-                sock_connect=None,
-                sock_read=10,
-                ceil_threshold=5,
-            )
-            self._connector = aiohttp.TCPConnector(
+            connector = aiohttp.TCPConnector(
                 limit=self.max_concurrent,
                 limit_per_host=0,
             )
             self._session = aiohttp.ClientSession(
-                connector=self._connector,
-                timeout=self._timeout,
+                connector=connector,
+                timeout=self._make_timeout(attempt=1),
                 headers={"User-Agent": self.user_agent},
             )
         return self._session
+
+    def _make_timeout(self, attempt: int) -> aiohttp.ClientTimeout:
+        """Timeouts for attempt number `attempt` (1, 2, ...): they grow."""
+        factor = self.timeout_growth ** (attempt - 1)
+
+        def scaled(seconds: float | None) -> float | None:
+            return None if seconds is None else seconds * factor
+
+        return aiohttp.ClientTimeout(
+            total=scaled(self.total_timeout),
+            connect=scaled(self.connect_timeout),  # incl. waiting for the pool
+            sock_connect=None,
+            sock_read=scaled(self.read_timeout),
+            ceil_threshold=5,
+        )
 
     async def crawl(
         self,
@@ -173,8 +210,10 @@ class AsyncCrawler:
         self.processed_urls = {}
         self.failed_urls = {}
         self.blocked_urls = {}
+        self.error_details = {}
         self.monitor = RequestMonitor()
-        self._retries = 0
+        self._attempts = Counter()
+        self.retry_strategy.reset_stats()
         if self.robots is not None:
             # robots.txt is downloaded through our session (connections,
             # User-Agent); the session is created here, inside the loop.
@@ -217,11 +256,35 @@ class AsyncCrawler:
             "active_requests": self.semaphores.get_stats()["active"],
             "elapsed": elapsed,
             "pages_per_sec": done / elapsed if elapsed > 0 else 0.0,
-            "retries": self._retries,
+            "retries": self.retry_strategy.stats.retries,
             # requests, current_rps, avg_rps, avg_interval, min_interval,
             # avg_wait (see RequestMonitor)
             **self.monitor.get_stats(),
         }
+
+    def get_error_stats(self) -> dict:
+        """Error statistics of the current crawl.
+
+        errors_by_type: every failed download attempt, by error type;
+        succeeded_after_retry: pages that loaded only after a retry;
+        avg_retry_time: seconds per retry (pause + the retried attempt);
+        permanent_errors: {url: error} that will not work on a retry;
+        failed_by_type: pages that finally failed, by error type;
+        plus calls, succeeded, failed, retries, retries_exhausted.
+        """
+        return {
+            **self.retry_strategy.stats.as_dict(),
+            "failed_by_type": dict(
+                Counter(details["type"] for details in self.error_details.values())
+            ),
+            "circuits_opened": self._circuits_opened(),
+        }
+
+    def _circuits_opened(self) -> int:
+        if self.circuit_breaker is None:
+            return 0
+        circuits = self.circuit_breaker.get_stats().values()
+        return sum(circuit["times_opened"] for circuit in circuits)
 
     def _format_progress(self) -> str:
         s = self.get_crawl_stats()
@@ -259,9 +322,12 @@ class AsyncCrawler:
                 self._start_page(url)
                 page = await self._process_page(url, depth, user_agent)
             except Exception as e:
-                error = self._describe_error(e)
-                logger.warning("Failed %s: %s", url, error)
+                error = describe_error(e)
+                if not isinstance(e, CrawlerError):
+                    # RetryStrategy has already logged download errors
+                    logger.warning("Failed %s: %s", url, error)
                 self.failed_urls[url] = error
+                self.error_details[url] = self._error_details(url, depth, e)
                 queue.mark_failed(url, error)
             else:
                 logger.info("Done %s (depth %d)", url, depth)
@@ -292,14 +358,13 @@ class AsyncCrawler:
             # Drop everything still waiting; pages in progress finish.
             self._crawl_queue.shutdown(immediate=True)
 
-    async def _process_page(
-        self, url: str, depth: int, user_agent: str | None = None
-    ) -> dict:
-        user_agent = user_agent or self.user_agent
+    async def _process_page(self, url: str, depth: int, user_agent: str) -> dict:
         crawl_delay = 0.0
         if self.robots is not None:
             crawl_delay = self.robots.get_crawl_delay(user_agent, url)
-        html = await self._fetch_with_retries(url, depth, user_agent, crawl_delay)
+        html = await self.retry_strategy.execute_with_retry(
+            self._fetch_once, url, depth, user_agent, crawl_delay
+        )
         page = await self.parser.parse_html(html, url)
         page["depth"] = depth
 
@@ -310,51 +375,70 @@ class AsyncCrawler:
                 self._enqueue(link, depth + 1)
         return page
 
-    async def _fetch_with_retries(
+    async def _fetch_once(
         self, url: str, depth: int, user_agent: str, crawl_delay: float
     ) -> str:
+        """One download attempt; RetryStrategy calls it again on errors.
+
+        Every attempt, a retry too, passes the circuit breaker, waits for
+        the domain's turn in the rate limiter and takes a semaphore slot.
+        Its timeouts grow with the attempt number.
+        """
         domain = urlparse(url).netloc
-        for attempt in range(self.max_retries + 1):
-            # Wait for the domain's turn before taking a semaphore slot,
-            # so a sleeping request does not block other domains.
+        self._attempts[url] += 1
+        attempt = self._attempts[url]
+        timeout = self._make_timeout(attempt)
+        # The circuit breaker goes first: a blocked domain should not even
+        # take a rate limiter slot. Then wait for the domain's turn before
+        # taking a semaphore slot, so a sleeping request does not block
+        # other domains.
+        async with self._circuit(domain):
             waited = await self.rate_limiter.acquire(domain, delay=crawl_delay)
             self.monitor.record_wait(waited)
-            try:
-                async with self.semaphores.acquire(url):
-                    logger.info("Downloading %s (depth %d)", url, depth)
-                    self.monitor.record_request(domain)
-                    return await self.fetch_url(url, user_agent)
-            except Exception as e:
-                if attempt == self.max_retries or not self._is_retryable(e):
-                    raise
-                delay = self._backoff_delay(attempt, e)
-                self._retries += 1
-                logger.warning(
-                    "Retry %d/%d for %s in %.1f s: %s",
-                    attempt + 1,
-                    self.max_retries,
+            async with self.semaphores.acquire(url):
+                logger.info(
+                    "Downloading %s (depth %d, attempt %d, timeout %s)",
                     url,
-                    delay,
-                    self._describe_error(e),
+                    depth,
+                    attempt,
+                    "none" if timeout.total is None else f"{timeout.total:g} s",
                 )
-                await asyncio.sleep(delay)
+                self.monitor.record_request(domain)
+                try:
+                    return await self.fetch_url(url, user_agent, timeout=timeout)
+                except aiohttp.ClientResponseError as e:
+                    if e.status == 429:
+                        self._slow_down(domain, e)
+                    raise
 
-    def _is_retryable(self, error: Exception) -> bool:
-        if isinstance(error, aiohttp.ClientResponseError):
-            return error.status in self.RETRY_STATUSES
-        if isinstance(error, aiohttp.ClientConnectorDNSError):
-            return False  # the domain does not exist; retrying will not help
-        return isinstance(error, (TimeoutError, aiohttp.ClientConnectionError))
+    def _circuit(self, domain: str):
+        """The circuit breaker's context, or one that does nothing."""
+        if self.circuit_breaker is None:
+            return contextlib.nullcontext()
+        return self.circuit_breaker.request(domain)
 
-    def _backoff_delay(self, attempt: int, error: Exception) -> float:
-        """Exponential backoff: base, 2*base, 4*base, ... up to backoff_max."""
-        delay = min(self.backoff_max, self.backoff_base * 2**attempt)
-        # 429/503 may say how long to wait in seconds: Retry-After: 10
-        headers = getattr(error, "headers", None) or {}
-        retry_after = headers.get("Retry-After", "")
-        if retry_after.isdigit():
-            delay = max(delay, min(float(retry_after), self.backoff_max))
-        return delay
+    def _slow_down(self, domain: str, error: Exception):
+        """After HTTP 429 hold back every request to the domain.
+
+        RetryStrategy only delays the request that got the error; without
+        this the other workers would keep hitting the domain at full speed.
+        """
+        seconds = self.retry_strategy.get_delay(classify_error(error), 0)
+        self.rate_limiter.pause(domain, seconds)
+        logger.warning(
+            "HTTP 429 from %s: pausing the domain for %.1f s", domain, seconds
+        )
+
+    def _error_details(self, url: str, depth: int, error: Exception) -> dict:
+        return {
+            "type": type(error).__name__,  # TransientError, PermanentError...
+            "message": describe_error(error),
+            "status": getattr(error, "status", None),
+            "attempts": self._attempts[url],
+            "depth": depth,
+            # the original exception, e.g. ClientResponseError
+            "cause": type(error.__cause__).__name__ if error.__cause__ else None,
+        }
 
     def _enqueue(self, url: str, depth: int, check_patterns: bool = True) -> bool:
         """Queue a URL if it passes all filters; return True if queued."""
@@ -433,13 +517,51 @@ class AsyncCrawler:
             url = parsed._replace(path="/").geturl()
         return url
 
-    @staticmethod
-    def _describe_error(error: Exception) -> str:
-        if isinstance(error, aiohttp.ClientResponseError):
-            return f"HTTP {error.status}"
-        message = str(error)
-        name = type(error).__name__
-        return f"{name}: {message}" if message else name
+    async def fetch_url(
+        self,
+        url: str,
+        user_agent: str | None = None,
+        timeout: aiohttp.ClientTimeout | None = None,
+    ) -> str:
+        """Download a page.
+
+        user_agent and timeout override the session's settings for this
+        request only. Errors are aiohttp's own (ClientResponseError,
+        TimeoutError, ...); RetryStrategy classifies them.
+        """
+        options = {}
+        if user_agent:
+            options["headers"] = {"User-Agent": user_agent}
+        if timeout is not None:
+            # Not timeout=None: for aiohttp that means "no timeout at all".
+            options["timeout"] = timeout
+        async with self._get_session().get(url, **options) as resp:
+            resp.raise_for_status()
+            site = await resp.text()
+        return site
+
+    async def close(self):
+        if self._session:
+            await self._session.close()
+
+    # --- Day 1-2 API ------------------------------------------------------
+    # Old entry points kept for fetch_demo(), main() and their tests.
+    # crawl() does not use them; new code should call crawl().
+
+    async def fetch_urls(self, urls: list[str]) -> dict[str, str]:
+        self._sites = {}
+        self._queue = asyncio.Queue()
+        async with asyncio.TaskGroup() as tg:
+            for url in urls:
+                await self._queue.put(url)
+
+            for _ in range(self.max_concurrent):
+                tg.create_task(self._worker())
+
+            await self._queue.join()
+            self._queue.shutdown()
+
+        return self._sites
 
     async def _worker(self):
         while True:
@@ -464,33 +586,6 @@ class AsyncCrawler:
                 logger.info("Done %s", url)
             finally:
                 self._queue.task_done()
-
-    async def fetch_url(self, url: str, user_agent: str | None = None) -> str:
-        """Download a page; user_agent overrides the session's User-Agent."""
-        headers = {"User-Agent": user_agent} if user_agent else None
-        async with self._get_session().get(url, headers=headers) as resp:
-            resp.raise_for_status()
-            site = await resp.text()
-        return site
-
-    async def fetch_urls(self, urls: list[str]) -> dict[str, str]:
-        self._sites = {}
-        self._queue = asyncio.Queue()
-        async with asyncio.TaskGroup() as tg:
-            for url in urls:
-                await self._queue.put(url)
-
-            for _ in range(self.max_concurrent):
-                tg.create_task(self._worker())
-
-            await self._queue.join()
-            self._queue.shutdown()
-
-        return self._sites
-
-    async def close(self):
-        if self._session:
-            await self._session.close()
 
     async def fetch_and_parse(self, url: str) -> dict:
         html = await self.fetch_url(url)
@@ -960,5 +1055,127 @@ async def demo_day4():
     print(f"Saved to:      {path}")
 
 
+# --- Day 5: errors and retries demo ------------------------------------------
+
+# httpbin.org answers with any status we ask for; each URL shows one case.
+ERROR_DEMO_URLS = {
+    "https://httpbin.org/status/404": "404: permanent, no retries",
+    "https://httpbin.org/status/403": "403: permanent, no retries",
+    "https://httpbin.org/status/500": "500: ServerError, only 1 retry",
+    "https://httpbin.org/status/503": "503: retried until retries run out",
+    "https://httpbin.org/status/429": "429: longer pauses, the domain slows down",
+    "https://httpbin.org/status/503,200": "503 or 200 at random: may succeed on a retry",
+    "https://httpbin.org/delay/3": "answers in 3 s: timeout, then a longer timeout works",
+    "https://no-such-site.invalid/": "DNS error: NetworkError, 2 retries",
+    "https://quotes.toscrape.com/": "a normal site: no errors",
+}
+ERROR_DEMO_MAX_PAGES = 20
+
+
+def demo_retry_strategy() -> RetryStrategy:
+    """The strategy from the task, with short pauses so the demo is quick."""
+    return RetryStrategy(
+        max_retries=3,
+        backoff_factor=2.0,
+        retry_on=[TransientError, NetworkError],
+        base_delay=0.5,  # 0.5, 1, 2 s
+        policies={
+            RateLimitError: RetryPolicy(base_delay=1.0),  # 1, 2, 4 s
+            ServerError: RetryPolicy(max_retries=1),
+            NetworkError: RetryPolicy(max_retries=2),
+        },
+    )
+
+
+async def demo_day5():
+    """Day 5 demo: error types, retries, error statistics and a report."""
+    logging.basicConfig(
+        level=logging.WARNING,
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    # Show "Result for ...: success after N retries" lines too.
+    logging.getLogger("retry").setLevel(logging.INFO)
+    logging.getLogger("circuit_breaker").setLevel(logging.INFO)
+
+    crawler = AsyncCrawler(
+        max_concurrent=5,
+        max_depth=1,
+        retry_strategy=demo_retry_strategy(),
+        total_timeout=2.0,  # /delay/3 fails at first...
+        timeout_growth=2.5,  # ...and gets 5 s on the retry
+        circuit_breaker=CircuitBreaker(
+            failure_rate=0.6, window=8, min_requests=5, recovery_time=3.0
+        ),
+    )
+    try:
+        # 1. RetryStrategy on its own, as in the task.
+        print("=== execute_with_retry(crawler.fetch_url, url) ===")
+        url = "https://httpbin.org/status/503,200"
+        strategy = demo_retry_strategy()
+        try:
+            await strategy.execute_with_retry(crawler.fetch_url, url)
+            print(f"{url}: loaded after {strategy.stats.retries} retries\n")
+        except CrawlerError as e:
+            print(f"{url}: failed, {type(e).__name__} ({e})\n")
+
+        # 2. A crawl over URLs with different errors.
+        print("=== Crawl ===")
+        for url, case in ERROR_DEMO_URLS.items():
+            print(f"  {url:40} {case}")
+        print()
+        results = await crawler.crawl(
+            start_urls=list(ERROR_DEMO_URLS),
+            max_pages=ERROR_DEMO_MAX_PAGES,
+            same_domain_only=True,
+            progress_interval=None,
+        )
+    finally:
+        await crawler.close()
+
+    errors = crawler.get_error_stats()
+    fmt = AsyncCrawler._format_seconds
+    print("\n=== Error statistics ===")
+    print(f"Pages:            {len(results)} loaded, {len(crawler.failed_urls)} failed")
+    print(
+        f"Download calls:   {errors['calls']} "
+        f"({errors['succeeded']} succeeded, {errors['failed']} failed)"
+    )
+    print("Errors by type:   (every failed attempt)")
+    for name, count in sorted(errors["errors_by_type"].items()):
+        print(f"  {name:20} {count}")
+    print(f"Retries:          {errors['retries']}")
+    print(f"Successful after a retry: {errors['succeeded_after_retry']}")
+    print(f"Average retry:    {fmt(errors['avg_retry_time'])} (pause + attempt)")
+    print(f"Circuits opened:  {errors['circuits_opened']}")
+    print("Permanent errors:")
+    for url, error in errors["permanent_errors"].items():
+        print(f"  {url}: {error}")
+    print("Failed pages:")
+    for url, details in crawler.error_details.items():
+        print(
+            f"  {url}: {details['type']} ({details['message']}), "
+            f"{details['attempts']} attempt(s)"
+        )
+
+    path = RESULTS_DIR / f"errors_{time.strftime('%Y%m%d_%H%M%S')}.json"
+    await save_results(
+        path,
+        {
+            "start_urls": ERROR_DEMO_URLS,
+            "settings": {
+                "max_depth": crawler.max_depth,
+                "max_pages": ERROR_DEMO_MAX_PAGES,
+                "total_timeout": crawler.total_timeout,
+                "timeout_growth": crawler.timeout_growth,
+            },
+            "error_stats": errors,
+            "errors": crawler.error_details,
+            "loaded": sorted(results),
+        },
+    )
+    print(f"\nReport saved to:  {path}")
+
+
 if __name__ == "__main__":
-    asyncio.run(demo_day4())
+    asyncio.run(demo_day5())
