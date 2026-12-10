@@ -2,7 +2,7 @@
 
 Асинхронный веб-краулер на `aiohttp` и `BeautifulSoup`. Обходит сайты в
 ширину с ограничением глубины и числа страниц, разбирает HTML и сохраняет
-результат в JSON. Соблюдает robots.txt и лимит частоты запросов, повторяет
+страницы в JSON, CSV или SQLite. Соблюдает robots.txt и лимит частоты запросов, повторяет
 временные ошибки с растущей паузой и временно отключает сбоящие домены.
 
 ## Запуск
@@ -11,11 +11,11 @@
 
 ```bash
 pip install -r requirements.txt
-python src/crawler/main.py      # демо дня 5: ошибки и повторы (нужен интернет)
-python -m pytest                # тесты (239, без сети)
+python src/crawler/main.py      # демо дня 6: сохранение в 4 формата (нужен интернет)
+python -m pytest                # тесты (304, без сети)
 ```
 
-Демо прошлых дней (`fetch_demo`, `main`, `demo_day3`, `demo_day4`)
+Демо прошлых дней (`demo_day3`, `demo_day4`, `demo_day5`)
 запускаются заменой вызова в последней строке `main.py`. Результаты
 сохраняются в `data/`.
 
@@ -31,6 +31,7 @@ crawler = AsyncCrawler(
     user_agent="MyBot/1.0",
     retry_strategy=RetryStrategy(max_retries=3, backoff_factor=2.0),
     circuit_breaker=CircuitBreaker(),
+    storage=SQLiteStorage("data/pages.db"),  # или JSONStorage, CSVStorage, MultiStorage
 )
 try:
     pages = await crawler.crawl(
@@ -41,6 +42,9 @@ finally:
 
 crawler.error_details      # {url: тип ошибки, статус, число попыток, ...}
 crawler.get_error_stats()  # ошибки по типам, успешные повторы, ...
+
+async for page in SQLiteStorage("data/pages.db").read():
+    ...                    # url, title, text, links, metadata, crawled_at, ...
 ```
 
 Ограничение частоты, robots.txt и circuit breaker по умолчанию выключены.
@@ -102,6 +106,31 @@ circuit breaker, лимит частоты и семафор и получает
 очередь с отложенными элементами и другой `join()`, а `execute_with_retry`
 из задания повторяет функцию внутри одного вызова.
 
+**Сохранение пачками.** `save()` кладёт страницу в буфер, пачка из
+`batch_size` записей пишется одной записью в файл или одной транзакцией
+(`executemany`). Последняя неполная пачка пишется в конце `crawl()`.
+Превращение пачки в текст идёт в отдельном потоке, запись — через
+`aiofiles` / `aiosqlite`, так что event loop не стоит.
+
+**JSON: строки или массив.** По умолчанию JSON Lines: дописывается дёшево,
+читается по записи, при падении теряется не больше строки. С `indent`
+получается форматированный массив, он тоже пишется по частям, но валиден
+только после `close()`.
+
+**CSV:** кодировка по умолчанию `utf-8-sig` (с BOM), иначе Excel покажет
+кириллицу кракозябрами; списки и словари лежат в ячейках как JSON.
+
+**SQLite:** повторный обход страницы обновляет строку (`ON CONFLICT(url)`),
+в файлах же появится дубль. Колонка `domain` с индексом нужна для выборок
+по сайту.
+
+**Ошибки записи не останавливают обход.** Ошибки диска и «database is
+locked» повторяются с растущей паузой; прочие ошибки — баг и не
+повторяются. Если пачку записать не удалось, она теряется и считается в
+`get_stats()["failed"]`, краулер пишет лог и идёт дальше. Ограничение: если
+в файл успела записаться часть пачки, повтор её продублирует; у SQLite
+откатывается транзакция.
+
 ## Структура
 
 ```
@@ -110,5 +139,7 @@ src/crawler/utils.py            очередь, семафоры, RateLimiter, �
 src/crawler/errors.py           типы ошибок, classify_error()
 src/crawler/retry.py            RetryStrategy, RetryPolicy, RetryStats
 src/crawler/circuit_breaker.py  CircuitBreaker
-tests/test_main.py              тесты
+src/crawler/data_storage.py     JSONStorage, CSVStorage, SQLiteStorage, MultiStorage
+tests/test_main.py              тесты краулера
+tests/test_data_storage.py      тесты сохранения
 ```

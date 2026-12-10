@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import time
+from datetime import datetime, timezone
 from collections import Counter
 from pathlib import Path
 
@@ -29,6 +30,14 @@ from utils import (
     RequestMonitor,
     RobotsParser,
     SemaphoreManager,
+)
+from data_storage import (
+    CSVStorage,
+    DataStorage,
+    JSONStorage,
+    MultiStorage,
+    SQLiteStorage,
+    StorageError,
 )
 
 logger = logging.getLogger(__name__)
@@ -75,6 +84,7 @@ class AsyncCrawler:
         read_timeout: float | None = 10.0,
         timeout_growth: float = 1.5,
         circuit_breaker: CircuitBreaker | None = None,
+        storage: DataStorage | MultiStorage | None = None,
     ):
         """
         requests_per_second, min_delay, jitter: delays between requests to
@@ -107,8 +117,8 @@ class AsyncCrawler:
         self.max_concurrent = max_concurrent
         self.max_depth = max_depth
         self._session = None
-        self._sites = None  # used only by the day 1 fetch_urls()
         self.parser = HTMLParser()
+        self.storage = storage
         self.semaphores = SemaphoreManager(max_concurrent, max_per_domain)
         self.rate_limiter = RateLimiter(
             requests_per_second,
@@ -240,6 +250,10 @@ class AsyncCrawler:
 
         if progress_interval is not None:
             print(self._format_progress(), flush=True)  # final line
+        if self.storage is not None:
+            # Write the last, incomplete batch: the data is on disk when
+            # crawl() returns, even if close() is never called.
+            await self._store(self.storage.flush())
         return self.processed_urls
 
     def get_crawl_stats(self) -> dict:
@@ -260,6 +274,8 @@ class AsyncCrawler:
             # requests, current_rps, avg_rps, avg_interval, min_interval,
             # avg_wait (see RequestMonitor)
             **self.monitor.get_stats(),
+            # saved, failed, batches, write_errors, buffered (see DataStorage)
+            "storage": self.storage.get_stats() if self.storage else None,
         }
 
     def get_error_stats(self) -> dict:
@@ -332,7 +348,24 @@ class AsyncCrawler:
             else:
                 logger.info("Done %s (depth %d)", url, depth)
                 self.processed_urls[url] = page
+                if self.storage is not None:
+                    await self._store(self.storage.save(page))
                 queue.mark_processed(url)
+
+    @staticmethod
+    async def _store(action) -> None:
+        """Await a storage call; a failed write must not stop the crawl.
+
+        The storage has already retried, logged and counted a StorageError
+        (see storage.get_stats()); anything else is unexpected and logged
+        here. The page stays in processed_urls either way.
+        """
+        try:
+            await action
+        except StorageError:
+            pass
+        except Exception:
+            logger.exception("Saving failed, the crawl goes on")
 
     def _next_user_agent(self) -> str:
         if self.rotate_user_agents:
@@ -362,10 +395,13 @@ class AsyncCrawler:
         crawl_delay = 0.0
         if self.robots is not None:
             crawl_delay = self.robots.get_crawl_delay(user_agent, url)
-        html = await self.retry_strategy.execute_with_retry(
+        html, status_code, content_type = await self.retry_strategy.execute_with_retry(
             self._fetch_once, url, depth, user_agent, crawl_delay
         )
         page = await self.parser.parse_html(html, url)
+        page["status_code"] = status_code
+        page["content_type"] = content_type
+        page["crawled_at"] = datetime.now(timezone.utc)  # when it was downloaded
         page["depth"] = depth
 
         # Links must be queued before the page is marked done,
@@ -377,7 +413,7 @@ class AsyncCrawler:
 
     async def _fetch_once(
         self, url: str, depth: int, user_agent: str, crawl_delay: float
-    ) -> str:
+    ) -> tuple[str, int, str]:
         """One download attempt; RetryStrategy calls it again on errors.
 
         Every attempt, a retry too, passes the circuit breaker, waits for
@@ -522,8 +558,12 @@ class AsyncCrawler:
         url: str,
         user_agent: str | None = None,
         timeout: aiohttp.ClientTimeout | None = None,
-    ) -> str:
-        """Download a page.
+    ) -> tuple[str, int, str]:
+        """Download a page; return (html, status_code, content_type).
+
+        content_type is the media type without parameters, e.g. "text/html"
+        for "text/html; charset=utf-8". status_code is always 2xx: other
+        statuses raise ClientResponseError.
 
         user_agent and timeout override the session's settings for this
         request only. Errors are aiohttp's own (ClientResponseError,
@@ -537,59 +577,17 @@ class AsyncCrawler:
             options["timeout"] = timeout
         async with self._get_session().get(url, **options) as resp:
             resp.raise_for_status()
-            site = await resp.text()
-        return site
+            html = await resp.text()
+            return html, resp.status, resp.content_type
 
     async def close(self):
-        if self._session:
-            await self._session.close()
-
-    # --- Day 1-2 API ------------------------------------------------------
-    # Old entry points kept for fetch_demo(), main() and their tests.
-    # crawl() does not use them; new code should call crawl().
-
-    async def fetch_urls(self, urls: list[str]) -> dict[str, str]:
-        self._sites = {}
-        self._queue = asyncio.Queue()
-        async with asyncio.TaskGroup() as tg:
-            for url in urls:
-                await self._queue.put(url)
-
-            for _ in range(self.max_concurrent):
-                tg.create_task(self._worker())
-
-            await self._queue.join()
-            self._queue.shutdown()
-
-        return self._sites
-
-    async def _worker(self):
-        while True:
-            try:
-                url = await self._queue.get()
-            except asyncio.QueueShutDown:
-                break
-
-            try:
-                logger.info("Downloading %s", url)
-                site = await self.fetch_url(url)
-                self._sites[url] = site
-            except aiohttp.ClientResponseError as e:
-                logger.warning("HTTP %d for %s: %s", e.status, url, e.message)
-            except asyncio.TimeoutError as e:
-                logger.warning("%s raised %s", url, type(e).__name__)
-            except aiohttp.ClientError as e:
-                logger.warning("%s raised %s", url, type(e).__name__)
-            except Exception:
-                logger.exception("Unexpected error for %s", url)
-            else:
-                logger.info("Done %s", url)
-            finally:
-                self._queue.task_done()
-
-    async def fetch_and_parse(self, url: str) -> dict:
-        html = await self.fetch_url(url)
-        return await self.parser.parse_html(html, url)
+        try:
+            if self._session:
+                await self._session.close()
+        finally:
+            # Also after a failed crawl: close() writes what is still buffered.
+            if self.storage is not None:
+                await self._store(self.storage.close())
 
 
 class HTMLParser:
@@ -752,143 +750,6 @@ class HTMLParser:
         return lists
 
 
-DEMO_URLS = [
-    "https://example.com",
-    "https://www.python.org",
-    "https://httpbin.org/html",
-    "https://httpbin.org/delay/1",
-    "https://httpbin.org/delay/2",
-    "https://httpbin.org/status/404",
-    "https://httpbin.org/status/500",
-    "https://this-domain-does-not-exist.invalid",
-    "http://10.255.255.1",
-]
-
-
-async def run_crawl(
-    urls: list[str], max_concurrent: int
-) -> tuple[dict[str, str], float]:
-    crawler = AsyncCrawler(max_concurrent=max_concurrent)
-    start = time.perf_counter()
-    try:
-        results = await crawler.fetch_urls(urls)
-    finally:
-        await crawler.close()
-    return results, time.perf_counter() - start
-
-
-def print_report(
-    title: str, urls: list[str], results: dict[str, str], elapsed: float
-) -> None:
-    print(f"\n=== {title} ===")
-    for url in urls:
-        if url in results:
-            print(f"  OK      {url} ({len(results[url])} chars)")
-        else:
-            print(f"  FAILED  {url}")
-    print(f"Loaded {len(results)}/{len(urls)} pages in {elapsed:.2f} s")
-
-
-async def fetch_demo():
-    """Day 1 demo: parallel vs sequential download."""
-    par_results, par_time = await run_crawl(DEMO_URLS, max_concurrent=5)
-    seq_results, seq_time = await run_crawl(DEMO_URLS, max_concurrent=1)
-
-    print_report("Parallel (5 workers)", DEMO_URLS, par_results, par_time)
-    print_report("Sequential (1 worker)", DEMO_URLS, seq_results, seq_time)
-    print(
-        f"\nParallel: {par_time:.2f} s, sequential: {seq_time:.2f} s, "
-        f"speedup x{seq_time / par_time:.1f}"
-    )
-
-
-PARSE_DEMO_URLS = [
-    "https://example.com",
-    "https://www.python.org",
-    "https://docs.python.org/3/",
-    "https://quotes.toscrape.com/",
-    "https://httpbin.org/html",
-    "https://httpbin.org/status/404",
-]
-
-PREVIEW_LIMIT = 5
-
-
-def preview(items: list, limit: int = PREVIEW_LIMIT) -> list:
-    """First `limit` items, with "..." appended if there are more."""
-    if len(items) > limit:
-        return items[:limit] + ["..."]
-    return items
-
-
-def summarize_page(page: dict) -> dict:
-    return {
-        "url": page["url"],
-        "title": page["title"],
-        "text_length": len(page["text"]),
-        "links_count": len(page["links"]),
-        "links": preview(page["links"]),
-        "images_count": len(page["images"]),
-        "headings": {
-            level: preview(page["headings"].get(level, []))
-            for level in ("h1", "h2", "h3")
-        },
-    }
-
-
-async def parse_pages(urls: list[str]) -> tuple[list[dict], list[str]]:
-    """Fetch and parse pages in parallel; return (parsed pages, failed URLs)."""
-    crawler = AsyncCrawler(max_concurrent=5)
-    try:
-        results = await asyncio.gather(
-            *(crawler.fetch_and_parse(url) for url in urls),
-            return_exceptions=True,
-        )
-    finally:
-        await crawler.close()
-
-    pages, failed = [], []
-    for url, result in zip(urls, results):
-        if isinstance(result, aiohttp.ClientResponseError):
-            logger.warning("Failed %s: HTTP %d", url, result.status)
-            failed.append(url)
-        elif isinstance(result, Exception):
-            logger.warning("Failed %s: %s", url, type(result).__name__)
-            failed.append(url)
-        else:
-            pages.append(result)
-    return pages, failed
-
-
-async def main():
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)-7s %(message)s",
-        datefmt="%H:%M:%S",
-    )
-
-    start = time.perf_counter()
-    pages, failed = await parse_pages(PARSE_DEMO_URLS)
-    elapsed = time.perf_counter() - start
-
-    for page in pages:
-        print(json.dumps(summarize_page(page), ensure_ascii=False, indent=4))
-
-    total_links = sum(len(page["links"]) for page in pages)
-    total_text = sum(len(page["text"]) for page in pages)
-    total_images = sum(len(page["images"]) for page in pages)
-    print("\n=== Statistics ===")
-    print(f"Parsed:      {len(pages)}/{len(PARSE_DEMO_URLS)} pages")
-    for url in failed:
-        print(f"Failed:      {url}")
-    print(f"Links:       {total_links}")
-    print(f"Images:      {total_images}")
-    print(f"Text length: {total_text} chars")
-    if pages:
-        print(f"Avg text:    {total_text // len(pages)} chars per page")
-    print(f"Time:        {elapsed:.2f} s")
-
-
 CRAWL_DEMO_START_URLS = [
     "https://quotes.toscrape.com/",
     "https://books.toscrape.com/",
@@ -900,7 +761,16 @@ async def save_results(path: Path, data: dict) -> None:
     """Write data as pretty JSON without blocking the event loop."""
     path.parent.mkdir(parents=True, exist_ok=True)
     async with aiofiles.open(path, "w", encoding="utf-8") as f:
-        await f.write(json.dumps(data, ensure_ascii=False, indent=2))
+        await f.write(
+            json.dumps(data, ensure_ascii=False, indent=2, default=_json_default)
+        )
+
+
+def _json_default(value):
+    """Pages hold crawled_at as a datetime; JSON gets an ISO string."""
+    if isinstance(value, datetime):
+        return value.isoformat()
+    raise TypeError(f"{type(value).__name__} is not JSON serializable")
 
 
 async def demo_day3():
@@ -1177,5 +1047,108 @@ async def demo_day5():
     print(f"\nReport saved to:  {path}")
 
 
+# --- Day 6: saving data demo ---------------------------------------------------
+
+STORAGE_DEMO_START_URL = "https://quotes.toscrape.com/"
+STORAGE_DEMO_MAX_PAGES = 30
+
+
+def file_size(path: Path) -> str:
+    size = path.stat().st_size if path.exists() else 0
+    return f"{size / 1024:.1f} KB"
+
+
+async def demo_day6():
+    """Day 6 demo: one crawl saved to JSON Lines, JSON, CSV and SQLite."""
+    logging.basicConfig(
+        level=logging.WARNING,
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    logging.getLogger("data_storage").setLevel(logging.INFO)  # write errors
+
+    out = RESULTS_DIR / f"day6_{time.strftime('%Y%m%d_%H%M%S')}"
+    storages = {
+        "JSON Lines": JSONStorage(out / "pages.jsonl", batch_size=10),
+        "JSON": JSONStorage(out / "pages.json", indent=2, batch_size=10),
+        "CSV": CSVStorage(out / "pages.csv", batch_size=10),
+        "SQLite": SQLiteStorage(out / "pages.db", batch_size=10),
+    }
+    db = storages["SQLite"]
+
+    # 1. Crawl once; every page goes to all four files.
+    crawler = AsyncCrawler(
+        max_concurrent=5,
+        max_depth=2,
+        requests_per_second=5.0,
+        storage=MultiStorage(*storages.values()),
+    )
+    print(f"Crawling {STORAGE_DEMO_START_URL}, max_pages={STORAGE_DEMO_MAX_PAGES}")
+    try:
+        results = await crawler.crawl(
+            start_urls=[STORAGE_DEMO_START_URL],
+            max_pages=STORAGE_DEMO_MAX_PAGES,
+            same_domain_only=True,
+        )
+    finally:
+        await crawler.close()  # writes the last batches, closes the files
+
+    # 2. What was written.
+    print(f"\n=== Saved to {out} ===")
+    print(f"Crawled pages: {len(results)}")
+    print(
+        f"{'format':12} {'file':12} {'saved':>6} {'batches':>8} {'errors':>7} {'size':>9}"
+    )
+    for name, storage in storages.items():
+        stats = storage.get_stats()
+        print(
+            f"{name:12} {storage.path.name:12} {stats['saved']:>6} "
+            f"{stats['batches']:>8} {stats['write_errors']:>7} "
+            f"{file_size(storage.path):>9}"
+        )
+
+    # 3. Reading back: every format gives the same records.
+    print("\n=== Reading back ===")
+    records = {}
+    for name, storage in storages.items():
+        records[name] = {record["url"]: record async for record in storage.read()}
+        print(f"{name:12} {len(records[name])} records")
+    reference = records["SQLite"]
+    same = all(found == reference for found in records.values())
+    print(f"All formats hold the same data: {'yes' if same else 'NO'}")
+
+    # 4. Statistics over the saved data.
+    pages = list(reference.values())
+    if not pages:
+        return
+    times = sorted(page["crawled_at"] for page in pages)
+    links = [link for page in pages for link in page["links"]]
+    print("\n=== Saved data ===")
+    print(f"Pages:          {len(pages)}")
+    print(f"Content types:  {dict(Counter(p['content_type'] for p in pages))}")
+    print(f"Status codes:   {dict(Counter(p['status_code'] for p in pages))}")
+    print(f"Text:           {sum(len(p['text']) for p in pages)} chars")
+    print(f"Links:          {len(links)} ({len(set(links))} unique)")
+    print(f"Crawled:        {times[0]:%H:%M:%S} - {times[-1]:%H:%M:%S} UTC")
+
+    # 5. The database can be searched with SQL (indexes: url, domain, ...).
+    print("\n=== SQLite queries ===")
+    rows = await db.query("SELECT domain, COUNT(*) AS pages FROM pages GROUP BY domain")
+    for row in rows:
+        print(f"  {row['domain']}: {row['pages']} pages")
+    print("Longest pages:")
+    rows = await db.query(
+        "SELECT url, LENGTH(text) AS chars FROM pages ORDER BY chars DESC LIMIT 3"
+    )
+    for row in rows:
+        print(f"  {row['chars']:>6} chars  {row['url']}")
+    print("Titles with 'love' in the url:")
+    rows = await db.query(
+        "SELECT url, title FROM pages WHERE url LIKE ? LIMIT 3", ("%love%",)
+    )
+    for row in rows:
+        print(f"  {row['url']}: {row['title']}")
+
+
 if __name__ == "__main__":
-    asyncio.run(demo_day5())
+    asyncio.run(demo_day6())

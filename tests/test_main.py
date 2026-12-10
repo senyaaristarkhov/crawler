@@ -249,9 +249,7 @@ class TestLinkExtraction:
             "<a href='/page#top'>3</a>"
             "<a href='https://site.com/page#x'>4</a>"
         )
-        assert parser.extract_links(soup, BASE_URL) == [
-            "https://site.com/page"
-        ]
+        assert parser.extract_links(soup, BASE_URL) == ["https://site.com/page"]
 
     def test_keeps_order(self, parser):
         soup = soup_of("<a href='/b'>b</a><a href='/a'>a</a><a href='/c'>c</a>")
@@ -301,24 +299,6 @@ class TestRelativeUrls:
             assert link.startswith(("http://", "https://"))
 
 
-# --- Integration with AsyncCrawler -------------------------------------------
-
-
-class TestFetchAndParse:
-    def test_returns_parsed_page(self, monkeypatch):
-        crawler = AsyncCrawler()
-
-        async def fake_fetch_url(url):
-            return VALID_HTML
-
-        monkeypatch.setattr(crawler, "fetch_url", fake_fetch_url)
-        result = asyncio.run(crawler.fetch_and_parse(BASE_URL))
-
-        assert result["url"] == BASE_URL
-        assert result["title"] == "Test Page"
-        assert "https://site.com/about" in result["links"]
-
-
 # --- Day 3: helpers ----------------------------------------------------------
 
 
@@ -326,6 +306,11 @@ def page(*links: str) -> str:
     """HTML page that contains only the given links."""
     anchors = "".join(f"<a href='{link}'>link</a>" for link in links)
     return f"<html><body>{anchors}</body></html>"
+
+
+def response(html: str, status: int = 200, content_type: str = "text/html"):
+    """What fetch_url returns: (html, status_code, content_type)."""
+    return html, status, content_type
 
 
 def run_crawl(site: dict[str, str], start_urls: list[str], **crawl_kwargs):
@@ -342,7 +327,7 @@ def run_crawl(site: dict[str, str], start_urls: list[str], **crawl_kwargs):
         await asyncio.sleep(0)  # let other workers run, like real I/O
         if url not in site:
             raise aiohttp.ClientResponseError(None, (), status=404)
-        return site[url]
+        return response(site[url])
 
     crawler.fetch_url = fake_fetch_url
     crawl_kwargs.setdefault("progress_interval", None)
@@ -536,9 +521,7 @@ class TestCrawlDepth:
     def test_max_pages_limits_crawl(self):
         site = {"https://s.com/": page(*[f"/p{i}" for i in range(20)])}
         site.update({f"https://s.com/p{i}": page() for i in range(20)})
-        crawler, results, fetches = run_crawl(
-            site, ["https://s.com/"], max_pages=5
-        )
+        crawler, results, fetches = run_crawl(site, ["https://s.com/"], max_pages=5)
         assert len(results) == 5
         assert sum(fetches.values()) == 5
         assert len(crawler.visited_urls) == 5
@@ -584,9 +567,7 @@ def crawled_paths(**crawl_kwargs) -> set[str]:
 
 class TestUrlFiltering:
     def test_same_domain_only_skips_other_sites(self):
-        assert "https://other.com/page" not in crawled_paths(
-            same_domain_only=True
-        )
+        assert "https://other.com/page" not in crawled_paths(same_domain_only=True)
 
     def test_other_sites_are_crawled_by_default(self):
         assert "https://other.com/page" in crawled_paths()
@@ -603,16 +584,12 @@ class TestUrlFiltering:
         assert "/img/photo.jpg?w=100" in paths
 
     def test_exclude_patterns(self):
-        paths = crawled_paths(
-            same_domain_only=True, exclude_patterns=[r"/login"]
-        )
+        paths = crawled_paths(same_domain_only=True, exclude_patterns=[r"/login"])
         assert "/login" not in paths
         assert "/about" in paths
 
     def test_include_patterns(self):
-        paths = crawled_paths(
-            same_domain_only=True, include_patterns=[r"/blog/"]
-        )
+        paths = crawled_paths(same_domain_only=True, include_patterns=[r"/blog/"])
         assert paths == {"/", "/blog/1", "/blog/drafts/2"}
 
     def test_exclude_wins_over_include(self):
@@ -628,9 +605,7 @@ class TestUrlFiltering:
         assert paths == {"/"}
 
     def test_single_string_is_accepted_as_pattern(self):
-        paths = crawled_paths(
-            same_domain_only=True, exclude_patterns=r"/login"
-        )
+        paths = crawled_paths(same_domain_only=True, exclude_patterns=r"/login")
         assert "/login" not in paths
         assert "/about" in paths
 
@@ -800,9 +775,7 @@ class TestSemaphoreManager:
     def test_crawler_respects_per_domain_limit(self):
         site = {"https://s.com/": page(*[f"/p{i}" for i in range(12)])}
         site.update({f"https://s.com/p{i}": page() for i in range(12)})
-        crawler = AsyncCrawler(
-            max_concurrent=10, max_depth=1, max_per_domain=2
-        )
+        crawler = AsyncCrawler(max_concurrent=10, max_depth=1, max_per_domain=2)
         active = peak = 0
 
         async def fake_fetch_url(url, user_agent=None, timeout=None):
@@ -811,12 +784,10 @@ class TestSemaphoreManager:
             peak = max(peak, active)
             await asyncio.sleep(0.01)
             active -= 1
-            return site[url]
+            return response(site[url])
 
         crawler.fetch_url = fake_fetch_url
-        results = asyncio.run(
-            crawler.crawl(["https://s.com/"], progress_interval=None)
-        )
+        results = asyncio.run(crawler.crawl(["https://s.com/"], progress_interval=None))
         assert len(results) == 13
         assert peak == 2  # 10 workers, but only 2 requests to s.com at once
 
@@ -1123,10 +1094,10 @@ def run_polite_crawl(
         fetched.append((url, user_agent, time.monotonic()))
         await asyncio.sleep(0)
         if fetch is not None:
-            return await fetch(url)
+            return response(await fetch(url))
         if url not in site:
             raise aiohttp.ClientResponseError(None, (), status=404)
-        return site[url]
+        return response(site[url])
 
     crawler.fetch_url = fake_fetch_url
 
@@ -1160,9 +1131,7 @@ class TestRobotsBlocking:
     def test_blocked_urls_are_counted_and_logged(self, caplog):
         with caplog.at_level(logging.INFO, logger="main"):
             crawler, _, _ = run_polite_crawl(ROBOTS_SITE, ROBOTS_SITE_RULES)
-        assert crawler.blocked_urls == {
-            "https://s.com/private/1": "AsyncCrawler/1.0"
-        }
+        assert crawler.blocked_urls == {"https://s.com/private/1": "AsyncCrawler/1.0"}
         assert crawler.get_crawl_stats()["blocked"] == 1
         assert "Blocked by robots.txt" in caplog.text
         assert "https://s.com/private/1" in caplog.text
@@ -1827,7 +1796,7 @@ class TestTimeouts:
 
         async def fake_fetch_url(url, user_agent=None, timeout=None):
             totals.append(timeout.total)
-            return await answers(url)
+            return response(await answers(url))
 
         crawler.fetch_url = fake_fetch_url
         results = asyncio.run(crawler.crawl(["https://s.com/"], progress_interval=None))
@@ -2042,3 +2011,64 @@ class TestCircuitBreaker:
         assert set(results) == set(site)
         assert set(crawler.failed_urls) == {"https://bad.com/"}
         assert crawler.get_error_stats()["circuits_opened"] >= 1
+
+
+# --- Day 6: status code and content type ---------------------------------------
+
+
+async def fetch_from_local_server(handler):
+    """Run fetch_url against an aiohttp server on localhost."""
+    from aiohttp import web
+
+    app = web.Application()
+    app.router.add_get("/", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    crawler = AsyncCrawler()
+    try:
+        return await crawler.fetch_url(f"http://127.0.0.1:{port}/")
+    finally:
+        await crawler.close()
+        await runner.cleanup()
+
+
+class TestFetchResponse:
+    def test_fetch_url_returns_status_and_content_type(self):
+        from aiohttp import web
+
+        async def handler(request):
+            return web.Response(
+                text="<html>ok</html>",
+                status=203,
+                content_type="text/html",
+                charset="utf-8",
+            )
+
+        html, status, content_type = asyncio.run(fetch_from_local_server(handler))
+        assert html == "<html>ok</html>"
+        assert status == 203
+        assert content_type == "text/html"  # without "; charset=utf-8"
+
+    def test_error_status_still_raises(self):
+        from aiohttp import web
+
+        async def handler(request):
+            return web.Response(status=404)
+
+        with pytest.raises(aiohttp.ClientResponseError):
+            asyncio.run(fetch_from_local_server(handler))
+
+    def test_crawl_puts_them_into_the_page(self):
+        crawler = AsyncCrawler(max_depth=0)
+
+        async def fake_fetch_url(url, user_agent=None, timeout=None):
+            return response(page(), 200, "application/xhtml+xml")
+
+        crawler.fetch_url = fake_fetch_url
+        results = asyncio.run(crawler.crawl(["https://s.com/"], progress_interval=None))
+        result = results["https://s.com/"]
+        assert result["status_code"] == 200
+        assert result["content_type"] == "application/xhtml+xml"
