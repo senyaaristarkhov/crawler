@@ -14,8 +14,8 @@ import aiohttp
 import pytest
 from bs4 import BeautifulSoup
 
-from circuit_breaker import CircuitBreaker
-from errors import (
+from utils import CircuitBreaker
+from models import (
     CrawlerError,
     NetworkError,
     ParseError,
@@ -28,7 +28,7 @@ from errors import (
     describe_error,
 )
 from main import AsyncCrawler, HTMLParser
-from retry import RetryPolicy, RetryStrategy
+from utils import RetryPolicy, RetryStrategy
 from utils import (
     CrawlerQueue,
     RateLimiter,
@@ -1104,7 +1104,7 @@ def run_polite_crawl(
     async def scenario():
         try:
             return await crawler.crawl(
-                list(start_urls), progress_interval=None, **(crawl_kwargs or {})
+                list(start_urls), **{"progress_interval": None, **(crawl_kwargs or {})}
             )
         finally:
             await crawler.close()
@@ -1257,12 +1257,13 @@ class TestMonitoring:
         assert stats["avg_rps"] > 0
         assert stats["current_rps"] > 0
 
-    def test_progress_line_shows_rate_and_blocked(self):
-        crawler, _, _ = run_polite_crawl(ROBOTS_SITE, ROBOTS_SITE_RULES)
-        line = crawler._format_progress()
-        assert "blocked: 1" in line
-        assert "req/s" in line
-        assert "avg interval:" in line
+    def test_progress_shows_blocked(self, capsys):
+        run_polite_crawl(
+            ROBOTS_SITE, ROBOTS_SITE_RULES, crawl_kwargs={"progress_interval": 0.01}
+        )
+        last = capsys.readouterr().err.splitlines()[-1]
+        assert "blocked 1" in last
+        assert "100%" in last
 
     def test_monitor_without_requests(self):
         stats = RequestMonitor().get_stats()
@@ -1401,7 +1402,7 @@ class TestCrawlerRetries:
 @pytest.fixture
 def sleeps(monkeypatch):
     """Pauses of RetryStrategy are recorded instead of waited for."""
-    import retry
+    import utils as retry
 
     recorded = []
     real_sleep = asyncio.sleep
@@ -1647,7 +1648,7 @@ class TestRetryStrategy:
 
     def test_attempts_are_logged(self, sleeps, caplog):
         fetch, _ = scripted(e503, "ok")
-        with caplog.at_level(logging.INFO, logger="retry"):
+        with caplog.at_level(logging.INFO, logger="utils"):
             run_strategy(RetryStrategy(), fetch, "https://a.com/x")
         assert (
             "TransientError on https://a.com/x (attempt 1): HTTP 503 "
@@ -1657,7 +1658,7 @@ class TestRetryStrategy:
 
     def test_final_failure_is_logged(self, sleeps, caplog):
         fetch, _ = scripted(lambda: http_error(404))
-        with caplog.at_level(logging.WARNING, logger="retry"):
+        with caplog.at_level(logging.WARNING, logger="utils"):
             with pytest.raises(PermanentError):
                 run_strategy(RetryStrategy(), fetch, "https://a.com/x")
         assert (
@@ -2072,3 +2073,36 @@ class TestFetchResponse:
         result = results["https://s.com/"]
         assert result["status_code"] == 200
         assert result["content_type"] == "application/xhtml+xml"
+
+
+class TestArgumentRanges:
+    @pytest.mark.parametrize(
+        "options, message",
+        [
+            ({"max_depth": -1}, "max_depth"),
+            ({"parse_workers": -1}, "parse_workers"),
+            ({"proxies": ["socks5://p:1080"]}, "proxy"),
+        ],
+    )
+    def test_constructor(self, options, message):
+        with pytest.raises(ValueError, match=message):
+            AsyncCrawler(**options)
+
+    @pytest.mark.parametrize(
+        "options, message",
+        [
+            ({"max_pages": 0}, "max_pages"),
+            ({"max_pages": -5}, "max_pages"),
+            ({"progress_interval": 0}, "progress_interval"),
+        ],
+    )
+    def test_crawl(self, options, message):
+        async def scenario():
+            crawler = AsyncCrawler()
+            try:
+                await crawler.crawl(["https://a.com/"], **options)
+            finally:
+                await crawler.close()
+
+        with pytest.raises(ValueError, match=message):
+            asyncio.run(scenario())

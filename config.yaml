@@ -1,0 +1,31 @@
+# Settings for demo.py (day 7). Every setting is described in the template:
+#     python src/crawler/main.py --init-config my-config.yaml
+# Run with the command line instead of the demo:
+#     python src/crawler/main.py --config config.yaml
+
+start_urls:
+  - https://quotes.toscrape.com/
+
+crawl:
+  max_pages: 50
+  max_depth: 2
+  max_concurrent: 10
+  same_domain_only: true
+
+politeness:
+  respect_robots: true
+  rate_limit: 5             # requests per second to one site
+
+retry:
+  max_retries: 2
+
+output:
+  files:                    # format by extension: .jsonl .json .csv .db
+    - data/pages.jsonl
+    - data/pages.db
+  report_json: data/stats.json
+
+logging:
+  level: INFO               # what goes to the file
+  console_level: WARNING    # what is printed
+  file: data/crawler.log

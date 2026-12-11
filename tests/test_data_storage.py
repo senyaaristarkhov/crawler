@@ -9,8 +9,8 @@ from datetime import datetime, timedelta, timezone
 import aiohttp
 import pytest
 
-import data_storage
-from data_storage import (
+import models as data_storage
+from models import (
     FIELDS,
     CSVStorage,
     JSONStorage,
@@ -442,7 +442,7 @@ class TestWriteErrors:
     def test_errors_are_logged(self, tmp_path, no_sleep, caplog):
         storage = JSONStorage(tmp_path / "p.jsonl", write_retries=1)
         failing_writes(storage, OSError("disk full"), OSError("disk full"))
-        with caplog.at_level("WARNING", logger="data_storage"):
+        with caplog.at_level("WARNING", logger="models"):
             with pytest.raises(StorageError):
                 run(save_all(storage, [record()]))
         messages = [r.getMessage() for r in caplog.records]
@@ -579,7 +579,7 @@ class TestCrawlerStorage:
 
         results = run(scenario())
         assert set(results) == set(SITE)  # every page processed
-        stats = crawler.get_crawl_stats()["storage"]
+        (stats,) = crawler.get_crawl_stats()["storage"].values()  # {file: stats}
         assert stats["failed"] == 3 and stats["saved"] == 0
 
     def test_close_closes_the_storage(self, tmp_path):

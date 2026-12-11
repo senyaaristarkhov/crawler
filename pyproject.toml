@@ -1,3 +1,6 @@
 [tool.pytest.ini_options]
 pythonpath = ["src/crawler"]
 testpaths = ["tests"]
+# Performance tests take about a minute: python -m pytest -m perf
+addopts = "-m 'not perf'"
+markers = ["perf: performance tests on a local site (slow, run with -m perf)"]

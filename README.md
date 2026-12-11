@@ -1,9 +1,14 @@
 # AsyncCrawler
 
-Асинхронный веб-краулер на `aiohttp` и `BeautifulSoup`. Обходит сайты в
-ширину с ограничением глубины и числа страниц, разбирает HTML и сохраняет
-страницы в JSON, CSV или SQLite. Соблюдает robots.txt и лимит частоты запросов, повторяет
-временные ошибки с растущей паузой и временно отключает сбоящие домены.
+Асинхронный веб-краулер на `aiohttp` и `BeautifulSoup`.
+- Обходит сайты в ширину с ограничением глубины и числа страниц.
+- Сохраняет страницы в JSON, CSV или SQLite.
+- Строит HTML-отчёт со статистикой.
+- Соблюдает robots.txt и лимит частоты запросов.
+- Повторяет временные ошибки с растущей паузой и ставит сбоящие сайты на
+  паузу.
+- Умеет ходить через прокси и хранить сессию (cookies).
+- Настраивается файлом YAML/JSON или из командной строки.
 
 ## Запуск
 
@@ -11,43 +16,27 @@
 
 ```bash
 pip install -r requirements.txt
-python src/crawler/main.py      # демо дня 6: сохранение в 4 формата (нужен интернет)
-python -m pytest                # тесты (304, без сети)
+python src/crawler/main.py      # готовые команды: «наберите это, чтобы…»
+python src/crawler/main.py --urls https://quotes.toscrape.com --max-pages 20 --output pages.db --report report.html
+python demo.py                  # демо: обход по config.yaml, результаты в data/
+python demo.py day3             # демо прошлых дней: day3 … day6
+python -m pytest                # тесты (517, без сети); -m perf — замеры
 ```
 
-Демо прошлых дней (`demo_day3`, `demo_day4`, `demo_day5`)
-запускаются заменой вызова в последней строке `main.py`. Результаты
-сохраняются в `data/`.
-
-## Использование
+Из Python:
 
 ```python
-crawler = AsyncCrawler(
-    max_concurrent=5,
-    max_depth=2,
-    requests_per_second=2.0,
-    min_delay=0.5,
-    respect_robots=True,
-    user_agent="MyBot/1.0",
-    retry_strategy=RetryStrategy(max_retries=3, backoff_factor=2.0),
-    circuit_breaker=CircuitBreaker(),
-    storage=SQLiteStorage("data/pages.db"),  # или JSONStorage, CSVStorage, MultiStorage
-)
-try:
-    pages = await crawler.crawl(
-        ["https://quotes.toscrape.com/"], max_pages=50, same_domain_only=True
-    )
-finally:
-    await crawler.close()
-
-crawler.error_details      # {url: тип ошибки, статус, число попыток, ...}
-crawler.get_error_stats()  # ошибки по типам, успешные повторы, ...
-
-async for page in SQLiteStorage("data/pages.db").read():
-    ...                    # url, title, text, links, metadata, crawled_at, ...
+async with AdvancedCrawler.from_config("config.yaml") as crawler:
+    await crawler.crawl()
+    print(crawler.get_stats()["successful"])
 ```
 
-Ограничение частоты, robots.txt и circuit breaker по умолчанию выключены.
+## Документация
+
+- [docs/examples.md](docs/examples.md) — примеры: командная строка, Python, чтение результатов
+- [docs/config.md](docs/config.md) — все настройки файла и командной строки
+- [docs/api.md](docs/api.md) — классы и методы
+- [docs/performance.md](docs/performance.md) — скорость, память, узкие места
 
 ## Неочевидные решения
 
@@ -131,15 +120,41 @@ locked» повторяются с растущей паузой; прочие �
 в файл успела записаться часть пачки, повтор её продублирует; у SQLite
 откатывается транзакция.
 
+**Статистика считается в одном месте.** `CrawlerStats` получает события
+краулера: страница готова, ответ получен, страница запрещена. Прогресс,
+`get_stats()` и отчёт берут числа оттуда, поэтому они не расходятся.
+Страницы и запросы считаются отдельно: страница с двумя повторами — это
+одна страница и три запроса.
+
+**Процент прогресса оценочный.** Сколько всего страниц, заранее неизвестно:
+ссылки находятся по ходу обхода. Поэтому «всего» — это готовые + в работе +
+в очереди, но не больше `max_pages`. ETA считается по скорости за последние
+10 секунд, а не с начала обхода.
+
+**Настройки проверяются строго.** Опечатка в файле — ошибка с подсказкой,
+а не тихое значение по умолчанию: `max_pgaes` иначе молча дал бы 100
+страниц вместо 5.
+
+**Разбор HTML — узкое место.** Он занимает около 90% процессорного
+времени, 2,5 мс на страницу, и идёт в том же потоке, что и сеть.
+`parse_workers` выносит его в процессы. По умолчанию это выключено: на
+реальных сайтах скорость ограничивает сеть.
+
+**Прокси и сессия задаются на уровне сессии aiohttp,** поэтому robots.txt и
+sitemap тоже идут через прокси и с теми же cookies. Адреса прокси в отчёт не
+попадают: в них бывают пароли.
+
 ## Структура
 
 ```
-src/crawler/main.py             AsyncCrawler, HTMLParser, демо
-src/crawler/utils.py            очередь, семафоры, RateLimiter, мониторинг, robots.txt
-src/crawler/errors.py           типы ошибок, classify_error()
-src/crawler/retry.py            RetryStrategy, RetryPolicy, RetryStats
-src/crawler/circuit_breaker.py  CircuitBreaker
-src/crawler/data_storage.py     JSONStorage, CSVStorage, SQLiteStorage, MultiStorage
-tests/test_main.py              тесты краулера
-tests/test_data_storage.py      тесты сохранения
+src/crawler/main.py    AsyncCrawler, AdvancedCrawler, HTMLParser, командная строка, демо прошлых дней
+src/crawler/config.py  файл настроек YAML/JSON, настройка логов
+src/crawler/models.py  типы ошибок; JSON/CSV/SQLite-хранилища
+src/crawler/utils.py   очередь, семафоры, RateLimiter, robots.txt, повторы,
+                       CircuitBreaker, SitemapParser
+src/crawler/stats.py   CrawlerStats, прогресс, JSON/HTML-отчёт
+demo.py, config.yaml   демо дней 3–7
+benchmarks/            тестовый сайт и замеры производительности
+docs/                  документация
+tests/                 тесты
 ```
